@@ -1,1 +1,358 @@
+#!/bin/sh
 
+CONFIG_FILE="/etc/cfyouxuan.conf"
+SCRIPT_PATH="/root/youxuan1.sh"
+LOG_FILE="/var/log/cfyouxuan.log"
+GITHUB_RAW_URL="https://raw.githubusercontent.com/yunfeibuzai/xmm/main/cfyouxuan/youxuan1"
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "错误: 未检测到 curl，请先安装（Alpine: apk add curl | Debian/Ubuntu: apt install -y curl）"
+    exit 1
+fi
+
+# 固定脚本路径至 /root/youxuan1.sh 供定时任务调用
+if [ -f "$0" ] && [ "$0" != "$SCRIPT_PATH" ]; then
+    cp -f "$0" "$SCRIPT_PATH"
+    chmod +x "$SCRIPT_PATH"
+fi
+
+update_script() {
+    echo "正在从 GitHub 拉取最新脚本..."
+    TMP_SCRIPT="/tmp/youxuan1_update_$$.sh"
+    if ! curl -fsSL --connect-timeout 15 "${GITHUB_RAW_URL}?t=$(date +%s)" -o "$TMP_SCRIPT"; then
+        rm -f "$TMP_SCRIPT"
+        echo "更新失败：无法连接 GitHub，请检查当前服务器网络。"
+        return 1
+    fi
+
+    FIRST_LINE=$(head -n 1 "$TMP_SCRIPT")
+    case "$FIRST_LINE" in
+        "#!/"*)
+            mv -f "$TMP_SCRIPT" "$SCRIPT_PATH"
+            chmod +x "$SCRIPT_PATH"
+            echo "脚本已更新为最新版本！正在重新加载..."
+            exec /bin/sh "$SCRIPT_PATH"
+            ;;
+        *)
+            rm -f "$TMP_SCRIPT"
+            echo "更新失败：拉取到的文件内容异常（非有效脚本），已保留原脚本。"
+            return 1
+            ;;
+    esac
+}
+
+init_config() {
+    if [ ! -r /dev/tty ]; then
+        echo "[$(date '+%F %T')] 错误: 缺少配置且当前无交互终端，请手动执行 /root/youxuan1.sh 完成初始化"
+        exit 1
+    fi
+
+    printf "请输入 Cloudflare 区域 ID (Zone ID): " >/dev/tty
+    read -r INPUT_ZONE </dev/tty
+    printf "请输入 Cloudflare API Token: " >/dev/tty
+    read -r INPUT_TOKEN </dev/tty
+    printf "请输入主域名 (例如 130209.xyz): " >/dev/tty
+    read -r INPUT_DOMAIN </dev/tty
+
+    CF_ZONE_ID=$(printf "%s" "$INPUT_ZONE" | tr -d ' \r\n')
+    CF_API_TOKEN=$(printf "%s" "$INPUT_TOKEN" | tr -d ' \r\n')
+    ROOT_DOMAIN=$(printf "%s" "$INPUT_DOMAIN" | tr 'A-Z' 'a-z' | sed -e 's|^https://||' -e 's|^http://||' -e 's|/.*$||' -e 's|\.$||' | tr -d ' \r\n')
+
+    if [ -z "$CF_ZONE_ID" ] || [ -z "$CF_API_TOKEN" ] || [ -z "$ROOT_DOMAIN" ]; then
+        echo "[$(date '+%F %T')] 错误: 区域 ID、API Token 和主域名均不能为空"
+        exit 1
+    fi
+
+    # 校验凭证与主域名是否匹配
+    VERIFY_RES=$(curl -sSL --connect-timeout 15 -X GET \
+        "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}" \
+        -H "Authorization: Bearer ${CF_API_TOKEN}" \
+        -H "Content-Type: application/json")
+
+    if ! printf "%s" "$VERIFY_RES" | grep -q '"success":true'; then
+        echo "[$(date '+%F %T')] 验证失败: 区域 ID 错误或 API Token 无权访问 (${VERIFY_RES})"
+        exit 1
+    fi
+
+    ZONE_NAME=$(printf "%s" "$VERIFY_RES" | grep -Eo '"name":"[^"]+"' | head -n 1 | cut -d'"' -f4)
+    if [ -n "$ZONE_NAME" ] && [ "$ZONE_NAME" != "$ROOT_DOMAIN" ]; then
+        echo "[$(date '+%F %T')] 错误: 输入的主域名 (${ROOT_DOMAIN}) 与区域 ID 对应的域名 (${ZONE_NAME}) 不一致"
+        exit 1
+    fi
+
+    DOMAIN_CM="cm1.${ROOT_DOMAIN}"
+    DOMAIN_CU="cu1.${ROOT_DOMAIN}"
+    DOMAIN_CT="ct1.${ROOT_DOMAIN}"
+    DOMAIN_V6="v6.${ROOT_DOMAIN}"
+
+    {
+        printf 'CF_ZONE_ID="%s"\n' "$CF_ZONE_ID"
+        printf 'CF_API_TOKEN="%s"\n' "$CF_API_TOKEN"
+        printf 'ROOT_DOMAIN="%s"\n' "$ROOT_DOMAIN"
+        printf 'DOMAIN_CM="%s"\n' "$DOMAIN_CM"
+        printf 'DOMAIN_CU="%s"\n' "$DOMAIN_CU"
+        printf 'DOMAIN_CT="%s"\n' "$DOMAIN_CT"
+        printf 'DOMAIN_V6="%s"\n' "$DOMAIN_V6"
+    } > "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+
+    echo "" >/dev/tty
+    echo "验证通过！将仅管理以下 4 个优选子域名（其他已有域名绝不触碰）：" >/dev/tty
+    echo "  移动 -> ${DOMAIN_CM} (A)" >/dev/tty
+    echo "  联通 -> ${DOMAIN_CU} (A)" >/dev/tty
+    echo "  电信 -> ${DOMAIN_CT} (A)" >/dev/tty
+    echo "  IPv6 -> ${DOMAIN_V6} (AAAA)" >/dev/tty
+    echo "" >/dev/tty
+}
+
+delete_record() {
+    DEL_ID="$1"
+    DEL_DESC="$2"
+    DEL_RES=$(curl -sSL --connect-timeout 15 -X DELETE \
+        "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${DEL_ID}" \
+        -H "Authorization: Bearer ${CF_API_TOKEN}" \
+        -H "Content-Type: application/json")
+    if printf "%s" "$DEL_RES" | grep -q '"success":true'; then
+        echo "[$(date '+%F %T')] 已清理冲突/重复记录 ${DEL_DESC}"
+    else
+        echo "[$(date '+%F %T')] 清理记录失败 ${DEL_DESC}: ${DEL_RES}"
+    fi
+}
+
+sync_dns() {
+    RECORD_NAME="$1"
+    TARGET_TYPE="$2"
+    NEW_IP="$3"
+
+    # 安全白名单校验：严格限制只允许操作 cm1/cu1/ct1/v6 子域名，绝不触碰其他域名
+    case "$RECORD_NAME" in
+        cm1.*|cu1.*|ct1.*|v6.*) ;;
+        *)
+            echo "[$(date '+%F %T')] 安全拦截: 拒绝操作非优选前缀域名 ${RECORD_NAME}"
+            return
+            ;;
+    esac
+
+    if [ -z "$NEW_IP" ]; then
+        echo "[$(date '+%F %T')] 跳过 ${RECORD_NAME}: 未提取到有效优选 IP"
+        return
+    fi
+
+    # 仅查询当前这一个子域名的解析记录
+    ALL_RES=$(curl -sSL --connect-timeout 15 -X GET \
+        "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records?name=${RECORD_NAME}&per_page=100" \
+        -H "Authorization: Bearer ${CF_API_TOKEN}" \
+        -H "Content-Type: application/json")
+
+    if ! printf "%s" "$ALL_RES" | grep -q '"success":true'; then
+        echo "[$(date '+%F %T')] 查询 ${RECORD_NAME} 记录失败，跳过更新以防重复创建: ${ALL_RES}"
+        return
+    fi
+
+    TMP_REC="/tmp/cf_rec_$$.tmp"
+    printf "%s" "$ALL_RES" | sed 's/},{/\n/g' > "$TMP_REC"
+
+    MATCHED_ID=""
+    MATCHED_CONTENT=""
+    MATCHED_PROXIED=""
+
+    while IFS= read -r LINE; do
+        REC_ID=$(printf "%s" "$LINE" | grep -Eo '"id":"[a-zA-Z0-9]+"' | head -n 1 | cut -d'"' -f4)
+        REC_NAME=$(printf "%s" "$LINE" | grep -Eo '"name":"[^"]*"' | head -n 1 | cut -d'"' -f4)
+        REC_TYPE=$(printf "%s" "$LINE" | grep -Eo '"type":"[A-Z]+"' | head -n 1 | cut -d'"' -f4)
+        REC_CONTENT=$(printf "%s" "$LINE" | grep -Eo '"content":"[^"]*"' | head -n 1 | cut -d'"' -f4)
+        REC_PROXIED=$(printf "%s" "$LINE" | grep -Eo '"proxied":(true|false)' | head -n 1 | cut -d':' -f2)
+
+        [ -z "$REC_ID" ] || [ -z "$REC_TYPE" ] && continue
+        # 二次核对记录名必须与目标子域名完全一致，绝不误删其他域名
+        [ "$REC_NAME" != "$RECORD_NAME" ] && continue
+
+        if [ "$REC_TYPE" != "$TARGET_TYPE" ]; then
+            delete_record "$REC_ID" "${RECORD_NAME} (${REC_TYPE} -> ${REC_CONTENT})"
+        else
+            if [ -z "$MATCHED_ID" ]; then
+                MATCHED_ID="$REC_ID"
+                MATCHED_CONTENT="$REC_CONTENT"
+                MATCHED_PROXIED="$REC_PROXIED"
+            else
+                delete_record "$REC_ID" "${RECORD_NAME} 重复记录 (${REC_TYPE} -> ${REC_CONTENT})"
+            fi
+        fi
+    done < "$TMP_REC"
+    rm -f "$TMP_REC"
+
+    PAYLOAD="{\"type\":\"${TARGET_TYPE}\",\"name\":\"${RECORD_NAME}\",\"content\":\"${NEW_IP}\",\"ttl\":60,\"proxied\":false}"
+
+    if [ -z "$MATCHED_ID" ]; then
+        CREATE_RES=$(curl -sSL --connect-timeout 15 -X POST \
+            "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$PAYLOAD")
+
+        if printf "%s" "$CREATE_RES" | grep -q '"success":true'; then
+            echo "[$(date '+%F %T')] 创建成功 ${RECORD_NAME} (${TARGET_TYPE}) -> ${NEW_IP}"
+        else
+            echo "[$(date '+%F %T')] 创建失败 ${RECORD_NAME}: ${CREATE_RES}"
+        fi
+    else
+        if [ "$MATCHED_CONTENT" = "$NEW_IP" ] && [ "$MATCHED_PROXIED" = "false" ]; then
+            echo "[$(date '+%F %T')] 无需更新 ${RECORD_NAME}: 当前已是 ${NEW_IP}"
+            return
+        fi
+
+        UPDATE_RES=$(curl -sSL --connect-timeout 15 -X PATCH \
+            "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${MATCHED_ID}" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$PAYLOAD")
+
+        if printf "%s" "$UPDATE_RES" | grep -q '"success":true'; then
+            echo "[$(date '+%F %T')] 更新成功 ${RECORD_NAME}: ${MATCHED_CONTENT} -> ${NEW_IP}"
+        else
+            echo "[$(date '+%F %T')] 更新失败 ${RECORD_NAME}: ${UPDATE_RES}"
+        fi
+    fi
+}
+
+ensure_cron() {
+    TARGET_CRON="*/30 * * * * /bin/sh ${SCRIPT_PATH} run >> ${LOG_FILE} 2>&1"
+    if ! crontab -l 2>/dev/null | grep -Fq "$TARGET_CRON"; then
+        EXISTING_CRON=$(crontab -l 2>/dev/null | grep -Fv "$SCRIPT_PATH")
+        {
+            [ -n "$EXISTING_CRON" ] && printf "%s\n" "$EXISTING_CRON"
+            printf "%s\n" "$TARGET_CRON"
+        } | crontab -
+
+        if command -v rc-service >/dev/null 2>&1; then
+            rc-service crond start >/dev/null 2>&1
+            rc-update add crond default >/dev/null 2>&1
+        elif command -v systemctl >/dev/null 2>&1; then
+            systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1
+        fi
+        echo "[$(date '+%F %T')] 已自动设置每 30 分钟定时任务（日志: ${LOG_FILE}）"
+    fi
+}
+
+run_sync() {
+    [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+    if [ -z "$CF_ZONE_ID" ] || [ -z "$CF_API_TOKEN" ] || [ -z "$ROOT_DOMAIN" ]; then
+        init_config
+    fi
+
+    URL="https://v2rayssr.com/cfip/"
+    UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    HTML=$(curl -fsSL -A "$UA" --connect-timeout 15 "$URL")
+    if [ -z "$HTML" ]; then
+        echo "[$(date '+%F %T')] 获取优选页面失败，请确认当前服务器位于海外"
+        exit 1
+    fi
+
+    ROWS=$(printf "%s" "$HTML" | tr '\n\r' ' ' | sed 's/<\/tr>/\n/g; s/<[^>]*>/ /g')
+
+    IP_CM=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+移动[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
+    IP_CU=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+联通[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
+    IP_CT=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+电信[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
+    IP_V6=$(printf "%s\n" "$ROWS" | grep -Ei '(^|[[:space:]])[0-9]+[[:space:]]+IPv6[[:space:]]' | grep -Eo '([0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F:]{1,39}|[0-9a-fA-F:]*::[0-9a-fA-F:]+' | head -n 1)
+
+    sync_dns "$DOMAIN_CM" "A"    "$IP_CM"
+    sync_dns "$DOMAIN_CU" "A"    "$IP_CU"
+    sync_dns "$DOMAIN_CT" "A"    "$IP_CT"
+    sync_dns "$DOMAIN_V6" "AAAA" "$IP_V6"
+
+    ensure_cron
+
+    # 自动裁剪日志文件，仅保留最近 500 行，避免占用磁盘
+    if [ -f "$LOG_FILE" ]; then
+        tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
+    fi
+}
+
+# 命令行直接参数入口（兼容 crontab 静默执行与快捷命令）
+case "$1" in
+    update)
+        update_script
+        exit 0
+        ;;
+    reset|config)
+        rm -f "$CONFIG_FILE"
+        init_config
+        run_sync
+        exit 0
+        ;;
+    run)
+        run_sync
+        exit 0
+        ;;
+esac
+
+# 非交互环境（如定时任务直接调用无参数脚本）直接执行同步
+if [ ! -t 0 ]; then
+    run_sync
+    exit 0
+fi
+
+# 首次运行尚未配置时直接进入初始化并同步
+if [ ! -f "$CONFIG_FILE" ]; then
+    init_config
+    run_sync
+    exit 0
+fi
+
+# 交互式管理菜单
+while true; do
+    . "$CONFIG_FILE"
+    echo ""
+    echo "========================================"
+    echo "   Cloudflare 优选 IP 自动同步管理"
+    echo "   当前主域名: ${ROOT_DOMAIN}"
+    echo "========================================"
+    echo "  1. 立即执行一次优选 IP 同步"
+    echo "  2. 重新配置（修改区域 ID / Token / 主域名）"
+    echo "  3. 一键更新最新脚本（从 GitHub 拉取）"
+    echo "  4. 查看定时任务与当前绑定域名"
+    echo "  5. 查看最近同步日志"
+    echo "  0. 退出"
+    echo "----------------------------------------"
+    printf "请选择操作 [0-5]: "
+    read -r CHOICE
+    case "$CHOICE" in
+        1)
+            run_sync
+            ;;
+        2)
+            rm -f "$CONFIG_FILE"
+            init_config
+            run_sync
+            ;;
+        3)
+            update_script
+            ;;
+        4)
+            echo ""
+            echo "当前受管域名："
+            echo "  移动: ${DOMAIN_CM}"
+            echo "  联通: ${DOMAIN_CU}"
+            echo "  电信: ${DOMAIN_CT}"
+            echo "  IPv6: ${DOMAIN_V6}"
+            echo ""
+            echo "当前定时任务："
+            crontab -l 2>/dev/null | grep "$SCRIPT_PATH" || echo "  未检测到定时任务"
+            ;;
+        5)
+            echo ""
+            if [ -f "$LOG_FILE" ]; then
+                tail -n 30 "$LOG_FILE"
+            else
+                echo "暂无日志记录。"
+            fi
+            ;;
+        0)
+            exit 0
+            ;;
+        *)
+            echo "无效选项，请重新输入。"
+            ;;
+    esac
+done
