@@ -1,24 +1,83 @@
 #!/bin/sh
 
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export PATH
+
 CONFIG_FILE="/etc/cfyouxuan.conf"
 SCRIPT_PATH="/root/youxuan1.sh"
 LOG_FILE="/var/log/cfyouxuan.log"
 LOCK_FILE="/tmp/cfyouxuan.lock"
 GITHUB_RAW_URL="https://raw.githubusercontent.com/yunfeibuzai/xmm/main/cfyouxuan/youxuan1"
+LOG_TO_FILE=0
 
 if ! command -v curl >/dev/null 2>&1; then
     echo "错误: 未检测到 curl，请先安装（Alpine: apk add curl ca-certificates | Debian/Ubuntu: apt install -y curl ca-certificates）"
     exit 1
 fi
 
-# 固定脚本路径至 /root/youxuan1.sh 供定时任务调用
-if [ -f "$0" ] && [ "$0" != "$SCRIPT_PATH" ]; then
+# 固定脚本路径至 /root/youxuan1.sh 供定时任务与快捷指令调用
+if [ -f "$0" ] && [ "$0" != "$SCRIPT_PATH" ] && [ "$0" != "/usr/local/bin/yx" ] && [ "$0" != "/usr/bin/yx" ]; then
     cp -f "$0" "$SCRIPT_PATH"
     chmod +x "$SCRIPT_PATH"
 fi
 
+# 自动注册全局快捷指令 yx（支持可写目录自动回退）
+ensure_shortcut() {
+    SHORTCUT_DIR=""
+    for DIR in /usr/local/bin /usr/bin; do
+        mkdir -p "$DIR" 2>/dev/null
+        if [ -d "$DIR" ] && [ -w "$DIR" ]; then
+            SHORTCUT_DIR="$DIR"
+            break
+        fi
+    done
+
+    [ -z "$SHORTCUT_DIR" ] && return
+    SHORTCUT_BIN="${SHORTCUT_DIR}/yx"
+
+    if [ ! -x "$SHORTCUT_BIN" ] || ! grep -Fq "$SCRIPT_PATH" "$SHORTCUT_BIN" 2>/dev/null; then
+        cat > "$SHORTCUT_BIN" <<EOF
+#!/bin/sh
+exec /bin/sh ${SCRIPT_PATH} "\$@"
+EOF
+        chmod +x "$SHORTCUT_BIN" 2>/dev/null
+    fi
+}
+
+ensure_shortcut
+
 log_msg() {
-    printf "[%s] %s\n" "$(date '+%F %T')" "$1"
+    MSG_LINE="[$(date '+%F %T')] $1"
+    printf "%s\n" "$MSG_LINE"
+    if [ "$LOG_TO_FILE" = "1" ]; then
+        printf "%s\n" "$MSG_LINE" >> "$LOG_FILE"
+    fi
+}
+
+list_procs() {
+    if ps -ef >/dev/null 2>&1; then
+        ps -ef
+    else
+        ps w 2>/dev/null || ps
+    fi
+}
+
+is_cron_running() {
+    list_procs | grep -E '[c]rond|[c]ron' >/dev/null 2>&1
+}
+
+is_task_enabled() {
+    crontab -l 2>/dev/null | grep -Fq "$SCRIPT_PATH"
+}
+
+set_paused_state() {
+    STATE_VAL="$1"
+    [ ! -f "$CONFIG_FILE" ] && return
+    TMP_CFG="/tmp/cfyouxuan_cfg_$$.tmp"
+    grep -v '^PAUSED=' "$CONFIG_FILE" > "$TMP_CFG"
+    printf 'PAUSED="%s"\n' "$STATE_VAL" >> "$TMP_CFG"
+    mv -f "$TMP_CFG" "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
 }
 
 acquire_lock() {
@@ -49,12 +108,11 @@ is_valid_ipv4() {
 
 is_valid_ipv6() {
     case "$1" in
+        *:::*) return 1 ;;
         *:*:*)
             printf "%s" "$1" | grep -Eq '^[0-9a-fA-F:]{6,39}$'
             ;;
-        *)
-            return 1
-            ;;
+        *) return 1 ;;
     esac
 }
 
@@ -77,6 +135,7 @@ update_script() {
             fi
             mv -f "$TMP_SCRIPT" "$SCRIPT_PATH"
             chmod +x "$SCRIPT_PATH"
+            ensure_shortcut
             echo "脚本已更新为最新版本！正在重新加载..."
             exec /bin/sh "$SCRIPT_PATH"
             ;;
@@ -90,7 +149,7 @@ update_script() {
 
 init_config() {
     if [ ! -r /dev/tty ]; then
-        log_msg "错误: 缺少配置且当前无交互终端，请手动执行 /root/youxuan1.sh 完成初始化"
+        log_msg "错误: 缺少配置且当前无交互终端，请手动执行 yx 完成初始化"
         exit 1
     fi
 
@@ -126,10 +185,21 @@ init_config() {
         exit 1
     fi
 
+    DNS_CHECK_RES=$(curl -sSL --retry 2 --connect-timeout 15 -X GET \
+        "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records?per_page=1" \
+        -H "Authorization: Bearer ${CF_API_TOKEN}" \
+        -H "Content-Type: application/json")
+
+    if ! printf "%s" "$DNS_CHECK_RES" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+        log_msg "权限校验失败: Token 缺少 DNS 读写权限 ($(extract_cf_error "$DNS_CHECK_RES"))"
+        exit 1
+    fi
+
     DOMAIN_CM="cm1.${ROOT_DOMAIN}"
     DOMAIN_CU="cu1.${ROOT_DOMAIN}"
     DOMAIN_CT="ct1.${ROOT_DOMAIN}"
     DOMAIN_V6="v6.${ROOT_DOMAIN}"
+    PAUSED="0"
 
     {
         printf 'CF_ZONE_ID="%s"\n' "$CF_ZONE_ID"
@@ -139,11 +209,13 @@ init_config() {
         printf 'DOMAIN_CU="%s"\n' "$DOMAIN_CU"
         printf 'DOMAIN_CT="%s"\n' "$DOMAIN_CT"
         printf 'DOMAIN_V6="%s"\n' "$DOMAIN_V6"
+        printf 'PAUSED="0"\n'
     } > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
 
     echo "" >/dev/tty
-    echo "验证通过！将仅管理以下 4 个优选子域名（其他已有域名绝不触碰）：" >/dev/tty
+    echo "验证通过！已创建快捷命令【yx】，后续在终端输入 yx 即可随时打开菜单。" >/dev/tty
+    echo "将仅管理以下 4 个优选子域名（其他已有域名绝不触碰）：" >/dev/tty
     echo "  移动 -> ${DOMAIN_CM} (A)" >/dev/tty
     echo "  联通 -> ${DOMAIN_CU} (A)" >/dev/tty
     echo "  电信 -> ${DOMAIN_CT} (A)" >/dev/tty
@@ -169,6 +241,8 @@ sync_dns() {
     RECORD_NAME="$1"
     TARGET_TYPE="$2"
     NEW_IP="$3"
+
+    [ -z "$RECORD_NAME" ] && return
 
     # 安全白名单校验：严格限制只允许操作 cm1/cu1/ct1/v6 子域名，绝不触碰其他域名
     case "$RECORD_NAME" in
@@ -202,21 +276,20 @@ sync_dns() {
     fi
 
     TMP_REC="/tmp/cf_rec_$$.tmp"
-    printf "%s" "$ALL_RES" | sed 's/},{/\n/g' > "$TMP_REC"
+    printf "%s" "$ALL_RES" | sed 's/"id"[[:space:]]*:[[:space:]]*"/\n"id":"/g' | grep '^"id":' > "$TMP_REC"
 
     MATCHED_ID=""
     MATCHED_CONTENT=""
     MATCHED_PROXIED=""
 
     while IFS= read -r LINE; do
-        REC_ID=$(printf "%s" "$LINE" | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[a-zA-Z0-9]+"' | head -n 1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"//; s/"$//')
+        REC_ID=$(printf "%s" "$LINE" | grep -Eo '^"id":"[a-zA-Z0-9]+"' | head -n 1 | cut -d'"' -f4)
         REC_NAME=$(printf "%s" "$LINE" | grep -Eo '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"name"[[:space:]]*:[[:space:]]*"//; s/"$//')
         REC_TYPE=$(printf "%s" "$LINE" | grep -Eo '"type"[[:space:]]*:[[:space:]]*"[A-Z]+"' | head -n 1 | sed 's/.*"type"[[:space:]]*:[[:space:]]*"//; s/"$//')
         REC_CONTENT=$(printf "%s" "$LINE" | grep -Eo '"content"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"content"[[:space:]]*:[[:space:]]*"//; s/"$//')
         REC_PROXIED=$(printf "%s" "$LINE" | grep -Eo '"proxied"[[:space:]]*:[[:space:]]*(true|false)' | head -n 1 | sed 's/.*"proxied"[[:space:]]*:[[:space:]]*//')
 
         [ -z "$REC_ID" ] || [ -z "$REC_TYPE" ] && continue
-        # 二次核对记录名必须与目标子域名完全一致，绝不误删其他域名
         [ "$REC_NAME" != "$RECORD_NAME" ] && continue
 
         if [ "$REC_TYPE" != "$TARGET_TYPE" ]; then
@@ -275,18 +348,17 @@ ensure_cron() {
             [ -n "$EXISTING_CRON" ] && printf "%s\n" "$EXISTING_CRON"
             printf "%s\n" "$TARGET_CRON"
         } | crontab -
-        log_msg "已自动设置每 30 分钟定时任务（日志: ${LOG_FILE}）"
+        log_msg "已开启每 30 分钟自动同步定时任务（日志: ${LOG_FILE}）"
     fi
 
-    # 兼容 Alpine / Debian / Ubuntu 及精简 LXC 容器，确保后台 cron 守护进程存活
-    if ! ps -ef 2>/dev/null | grep -E '[c]rond|[c]ron' >/dev/null 2>&1; then
+    if ! is_cron_running; then
         if command -v rc-service >/dev/null 2>&1; then
             rc-service crond start >/dev/null 2>&1
             rc-update add crond default >/dev/null 2>&1
         elif command -v systemctl >/dev/null 2>&1; then
             systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1
         fi
-        if ! ps -ef 2>/dev/null | grep -E '[c]rond|[c]ron' >/dev/null 2>&1; then
+        if ! is_cron_running; then
             if command -v crond >/dev/null 2>&1; then
                 crond >/dev/null 2>&1
             elif command -v cron >/dev/null 2>&1; then
@@ -294,6 +366,48 @@ ensure_cron() {
             fi
         fi
     fi
+}
+
+remove_cron() {
+    EXISTING_CRON=$(crontab -l 2>/dev/null | grep -Fv "$SCRIPT_PATH")
+    if [ -n "$EXISTING_CRON" ]; then
+        printf "%s\n" "$EXISTING_CRON" | crontab -
+    else
+        crontab -r 2>/dev/null
+    fi
+}
+
+kill_other_instances() {
+    if [ -f "$LOCK_FILE" ]; then
+        LOCK_PID=$(cat "$LOCK_FILE" 2>/dev/null)
+        if [ -n "$LOCK_PID" ] && [ "$LOCK_PID" != "$$" ] && kill -0 "$LOCK_PID" 2>/dev/null; then
+            kill "$LOCK_PID" 2>/dev/null
+        fi
+    fi
+
+    OTHER_PIDS=$(list_procs | grep -F "$SCRIPT_PATH" | awk '{print $1}' | grep -E '^[0-9]+$')
+    for PID in $OTHER_PIDS; do
+        if [ "$PID" != "$$" ] && [ "$PID" != "$PPID" ]; then
+            kill "$PID" 2>/dev/null
+        fi
+    done
+
+    rm -f "$LOCK_FILE" /tmp/cfip_page_*.html /tmp/cf_rec_*.tmp
+}
+
+stop_script() {
+    [ -t 1 ] && LOG_TO_FILE=1
+    remove_cron
+    kill_other_instances
+    set_paused_state "1"
+    log_msg "已一键停止脚本：定时任务已移除，后台运行进程与临时锁已清理（保留配置文件与快捷命令 yx）。"
+}
+
+start_script() {
+    [ -t 1 ] && LOG_TO_FILE=1
+    set_paused_state "0"
+    ensure_cron
+    run_sync
 }
 
 test_connectivity() {
@@ -307,6 +421,8 @@ test_connectivity() {
 }
 
 run_sync() {
+    [ -t 1 ] && LOG_TO_FILE=1
+
     [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
     if [ -z "$CF_ZONE_ID" ] || [ -z "$CF_API_TOKEN" ] || [ -z "$ROOT_DOMAIN" ]; then
         init_config
@@ -325,7 +441,7 @@ run_sync() {
         exit 1
     fi
 
-    ROWS=$(tr '\n\r' ' ' < "$TMP_HTML" | sed 's/<\/tr>/\n/g; s/<[^>]*>/ /g')
+    ROWS=$(tr '\n\r' ' ' < "$TMP_HTML" | sed 's/<\/[tT][rR]>/\n/g; s/&nbsp;/ /g; s/<[^>]*>/ /g')
     rm -f "$TMP_HTML"
 
     IP_CM=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+移动[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
@@ -338,7 +454,10 @@ run_sync() {
     sync_dns "$DOMAIN_CT" "A"    "$IP_CT"
     sync_dns "$DOMAIN_V6" "AAAA" "$IP_V6"
 
-    ensure_cron
+    # 若未处于手动停止状态，则确保定时任务存在
+    if [ "$PAUSED" != "1" ]; then
+        ensure_cron
+    fi
 
     # 自动裁剪日志文件，仅保留最近 500 行，避免占用小容量容器磁盘
     if [ -f "$LOG_FILE" ]; then
@@ -347,22 +466,18 @@ run_sync() {
 }
 
 uninstall_all() {
-    printf "确认删除本地配置、日志、定时任务及脚本文件吗？[y/N]: "
+    printf "确认一键彻底删除脚本、配置文件、日志、定时任务及快捷方式 yx 吗？[y/N]: "
     read -r CONFIRM
     case "$CONFIRM" in
         y|Y)
-            EXISTING_CRON=$(crontab -l 2>/dev/null | grep -Fv "$SCRIPT_PATH")
-            if [ -n "$EXISTING_CRON" ]; then
-                printf "%s\n" "$EXISTING_CRON" | crontab -
-            else
-                crontab -r 2>/dev/null
-            fi
-            rm -f "$CONFIG_FILE" "$LOG_FILE" "$LOCK_FILE" "$SCRIPT_PATH"
-            echo "已彻底卸载（Cloudflare 上已生成的解析记录不会被删除）。"
+            remove_cron
+            kill_other_instances
+            rm -f "$CONFIG_FILE" "$LOG_FILE" "$LOCK_FILE" "/usr/local/bin/yx" "/usr/bin/yx" "$SCRIPT_PATH"
+            echo "已一键彻底删除所有本地文件与定时任务（Cloudflare 上已解析的域名记录不会被删除）。"
             exit 0
             ;;
         *)
-            echo "已取消卸载。"
+            echo "已取消删除。"
             ;;
     esac
 }
@@ -376,6 +491,18 @@ case "$1" in
         rm -f "$CONFIG_FILE"
         init_config
         run_sync
+        exit 0
+        ;;
+    stop)
+        stop_script
+        exit 0
+        ;;
+    start)
+        start_script
+        exit 0
+        ;;
+    delete|uninstall)
+        uninstall_all
         exit 0
         ;;
     run)
@@ -397,35 +524,51 @@ fi
 
 while true; do
     . "$CONFIG_FILE"
+    if is_task_enabled && [ "$PAUSED" != "1" ]; then
+        STATUS_TEXT="自动同步运行中 (每 30 分钟)"
+    else
+        STATUS_TEXT="已停止自动同步"
+    fi
+
     echo ""
     echo "========================================"
     echo "   Cloudflare 优选 IP 自动同步管理"
     echo "   当前主域名: ${ROOT_DOMAIN}"
+    echo "   运行状态:   ${STATUS_TEXT}"
+    echo "   快捷指令:   终端输入 yx 可随时呼出菜单"
     echo "========================================"
     echo "  1. 立即执行一次优选 IP 同步"
-    echo "  2. 重新配置（修改区域 ID / Token / 主域名）"
-    echo "  3. 一键更新最新脚本（从 GitHub 拉取）"
-    echo "  4. 查看定时任务、进程状态与受管域名"
-    echo "  5. 查看最近同步日志"
-    echo "  6. 检测数据源与 CF API 连通性"
-    echo "  7. 卸载脚本与定时任务"
+    echo "  2. 开启/恢复每 30 分钟自动同步"
+    echo "  3. 一键停止脚本（停止定时任务与运行中进程）"
+    echo "  4. 重新配置（修改区域 ID / Token / 主域名）"
+    echo "  5. 一键更新最新脚本（从 GitHub 拉取）"
+    echo "  6. 查看定时任务、进程状态与受管域名"
+    echo "  7. 查看最近同步日志"
+    echo "  8. 检测数据源与 CF API 连通性"
+    echo "  9. 一键彻底删除脚本（卸载所有文件与任务）"
     echo "  0. 退出"
     echo "----------------------------------------"
-    printf "请选择操作 [0-7]: "
+    printf "请选择操作 [0-9]: "
     read -r CHOICE
     case "$CHOICE" in
         1)
             run_sync
             ;;
         2)
+            start_script
+            ;;
+        3)
+            stop_script
+            ;;
+        4)
             rm -f "$CONFIG_FILE"
             init_config
             run_sync
             ;;
-        3)
+        5)
             update_script
             ;;
-        4)
+        6)
             echo ""
             echo "当前受管域名："
             echo "  移动: ${DOMAIN_CM}"
@@ -433,13 +576,15 @@ while true; do
             echo "  电信: ${DOMAIN_CT}"
             echo "  IPv6: ${DOMAIN_V6}"
             echo ""
+            echo "快捷指令路径: $(command -v yx || echo '未检测到')"
+            echo ""
             echo "当前定时任务："
-            crontab -l 2>/dev/null | grep "$SCRIPT_PATH" || echo "  未检测到定时任务"
+            crontab -l 2>/dev/null | grep "$SCRIPT_PATH" || echo "  未启用定时任务"
             echo ""
             echo "定时服务进程："
-            ps -ef 2>/dev/null | grep -E '[c]rond|[c]ron' || echo "  警告: 未检测到运行中的 cron 进程"
+            list_procs | grep -E '[c]rond|[c]ron' || echo "  警告: 未检测到运行中的 cron 进程"
             ;;
-        5)
+        7)
             echo ""
             if [ -f "$LOG_FILE" ]; then
                 tail -n 30 "$LOG_FILE"
@@ -447,10 +592,10 @@ while true; do
                 echo "暂无日志记录。"
             fi
             ;;
-        6)
+        8)
             test_connectivity
             ;;
-        7)
+        9)
             uninstall_all
             ;;
         0)
