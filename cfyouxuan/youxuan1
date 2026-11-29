@@ -3,10 +3,11 @@
 CONFIG_FILE="/etc/cfyouxuan.conf"
 SCRIPT_PATH="/root/youxuan1.sh"
 LOG_FILE="/var/log/cfyouxuan.log"
+LOCK_FILE="/tmp/cfyouxuan.lock"
 GITHUB_RAW_URL="https://raw.githubusercontent.com/yunfeibuzai/xmm/main/cfyouxuan/youxuan1"
 
 if ! command -v curl >/dev/null 2>&1; then
-    echo "错误: 未检测到 curl，请先安装（Alpine: apk add curl | Debian/Ubuntu: apt install -y curl）"
+    echo "错误: 未检测到 curl，请先安装（Alpine: apk add curl ca-certificates | Debian/Ubuntu: apt install -y curl ca-certificates）"
     exit 1
 fi
 
@@ -16,10 +17,51 @@ if [ -f "$0" ] && [ "$0" != "$SCRIPT_PATH" ]; then
     chmod +x "$SCRIPT_PATH"
 fi
 
+log_msg() {
+    printf "[%s] %s\n" "$(date '+%F %T')" "$1"
+}
+
+acquire_lock() {
+    if [ -f "$LOCK_FILE" ]; then
+        OLD_PID=$(cat "$LOCK_FILE" 2>/dev/null)
+        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+            log_msg "检测到另一个同步进程正在运行 (PID: ${OLD_PID})，跳过本轮执行"
+            exit 0
+        fi
+        rm -f "$LOCK_FILE"
+    fi
+    printf "%s" "$$" > "$LOCK_FILE"
+    trap 'rm -f "$LOCK_FILE"' EXIT INT TERM
+}
+
+extract_cf_error() {
+    ERR_MSG=$(printf "%s" "$1" | grep -Eo '"message"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"message"[[:space:]]*:[[:space:]]*"//; s/"$//')
+    if [ -n "$ERR_MSG" ]; then
+        printf "%s" "$ERR_MSG"
+    else
+        printf "%s" "$1"
+    fi
+}
+
+is_valid_ipv4() {
+    printf "%s" "$1" | grep -Eq '^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$' && [ "$1" != "0.0.0.0" ]
+}
+
+is_valid_ipv6() {
+    case "$1" in
+        *:*:*)
+            printf "%s" "$1" | grep -Eq '^[0-9a-fA-F:]{6,39}$'
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 update_script() {
     echo "正在从 GitHub 拉取最新脚本..."
     TMP_SCRIPT="/tmp/youxuan1_update_$$.sh"
-    if ! curl -fsSL --connect-timeout 15 "${GITHUB_RAW_URL}?t=$(date +%s)" -o "$TMP_SCRIPT"; then
+    if ! curl -fsSL --retry 2 --connect-timeout 15 "${GITHUB_RAW_URL}?t=$(date +%s)" -o "$TMP_SCRIPT"; then
         rm -f "$TMP_SCRIPT"
         echo "更新失败：无法连接 GitHub，请检查当前服务器网络。"
         return 1
@@ -28,6 +70,11 @@ update_script() {
     FIRST_LINE=$(head -n 1 "$TMP_SCRIPT")
     case "$FIRST_LINE" in
         "#!/"*)
+            if ! sh -n "$TMP_SCRIPT" >/dev/null 2>&1; then
+                rm -f "$TMP_SCRIPT"
+                echo "更新失败：拉取到的脚本语法校验未通过，已保留原脚本。"
+                return 1
+            fi
             mv -f "$TMP_SCRIPT" "$SCRIPT_PATH"
             chmod +x "$SCRIPT_PATH"
             echo "脚本已更新为最新版本！正在重新加载..."
@@ -43,7 +90,7 @@ update_script() {
 
 init_config() {
     if [ ! -r /dev/tty ]; then
-        echo "[$(date '+%F %T')] 错误: 缺少配置且当前无交互终端，请手动执行 /root/youxuan1.sh 完成初始化"
+        log_msg "错误: 缺少配置且当前无交互终端，请手动执行 /root/youxuan1.sh 完成初始化"
         exit 1
     fi
 
@@ -59,24 +106,23 @@ init_config() {
     ROOT_DOMAIN=$(printf "%s" "$INPUT_DOMAIN" | tr 'A-Z' 'a-z' | sed -e 's|^https://||' -e 's|^http://||' -e 's|/.*$||' -e 's|\.$||' | tr -d ' \r\n')
 
     if [ -z "$CF_ZONE_ID" ] || [ -z "$CF_API_TOKEN" ] || [ -z "$ROOT_DOMAIN" ]; then
-        echo "[$(date '+%F %T')] 错误: 区域 ID、API Token 和主域名均不能为空"
+        log_msg "错误: 区域 ID、API Token 和主域名均不能为空"
         exit 1
     fi
 
-    # 校验凭证与主域名是否匹配
-    VERIFY_RES=$(curl -sSL --connect-timeout 15 -X GET \
+    VERIFY_RES=$(curl -sSL --retry 2 --connect-timeout 15 -X GET \
         "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}" \
         -H "Authorization: Bearer ${CF_API_TOKEN}" \
         -H "Content-Type: application/json")
 
-    if ! printf "%s" "$VERIFY_RES" | grep -q '"success":true'; then
-        echo "[$(date '+%F %T')] 验证失败: 区域 ID 错误或 API Token 无权访问 (${VERIFY_RES})"
+    if ! printf "%s" "$VERIFY_RES" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+        log_msg "验证失败: $(extract_cf_error "$VERIFY_RES")"
         exit 1
     fi
 
-    ZONE_NAME=$(printf "%s" "$VERIFY_RES" | grep -Eo '"name":"[^"]+"' | head -n 1 | cut -d'"' -f4)
+    ZONE_NAME=$(printf "%s" "$VERIFY_RES" | grep -Eo '"name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed 's/.*"name"[[:space:]]*:[[:space:]]*"//; s/"$//')
     if [ -n "$ZONE_NAME" ] && [ "$ZONE_NAME" != "$ROOT_DOMAIN" ]; then
-        echo "[$(date '+%F %T')] 错误: 输入的主域名 (${ROOT_DOMAIN}) 与区域 ID 对应的域名 (${ZONE_NAME}) 不一致"
+        log_msg "错误: 输入的主域名 (${ROOT_DOMAIN}) 与区域 ID 对应的域名 (${ZONE_NAME}) 不一致"
         exit 1
     fi
 
@@ -108,14 +154,14 @@ init_config() {
 delete_record() {
     DEL_ID="$1"
     DEL_DESC="$2"
-    DEL_RES=$(curl -sSL --connect-timeout 15 -X DELETE \
+    DEL_RES=$(curl -sSL --retry 2 --connect-timeout 15 -X DELETE \
         "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${DEL_ID}" \
         -H "Authorization: Bearer ${CF_API_TOKEN}" \
         -H "Content-Type: application/json")
-    if printf "%s" "$DEL_RES" | grep -q '"success":true'; then
-        echo "[$(date '+%F %T')] 已清理冲突/重复记录 ${DEL_DESC}"
+    if printf "%s" "$DEL_RES" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+        log_msg "已清理冲突/重复记录 ${DEL_DESC}"
     else
-        echo "[$(date '+%F %T')] 清理记录失败 ${DEL_DESC}: ${DEL_RES}"
+        log_msg "清理记录失败 ${DEL_DESC}: $(extract_cf_error "$DEL_RES")"
     fi
 }
 
@@ -128,24 +174,30 @@ sync_dns() {
     case "$RECORD_NAME" in
         cm1.*|cu1.*|ct1.*|v6.*) ;;
         *)
-            echo "[$(date '+%F %T')] 安全拦截: 拒绝操作非优选前缀域名 ${RECORD_NAME}"
+            log_msg "安全拦截: 拒绝操作非优选前缀域名 ${RECORD_NAME}"
             return
             ;;
     esac
 
-    if [ -z "$NEW_IP" ]; then
-        echo "[$(date '+%F %T')] 跳过 ${RECORD_NAME}: 未提取到有效优选 IP"
-        return
+    if [ "$TARGET_TYPE" = "A" ]; then
+        if ! is_valid_ipv4 "$NEW_IP"; then
+            log_msg "跳过 ${RECORD_NAME}: 未提取到合法的 IPv4 优选地址 (${NEW_IP:-空})"
+            return
+        fi
+    else
+        if ! is_valid_ipv6 "$NEW_IP"; then
+            log_msg "跳过 ${RECORD_NAME}: 未提取到合法的 IPv6 优选地址 (${NEW_IP:-空})"
+            return
+        fi
     fi
 
-    # 仅查询当前这一个子域名的解析记录
-    ALL_RES=$(curl -sSL --connect-timeout 15 -X GET \
+    ALL_RES=$(curl -sSL --retry 2 --connect-timeout 15 -X GET \
         "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records?name=${RECORD_NAME}&per_page=100" \
         -H "Authorization: Bearer ${CF_API_TOKEN}" \
         -H "Content-Type: application/json")
 
-    if ! printf "%s" "$ALL_RES" | grep -q '"success":true'; then
-        echo "[$(date '+%F %T')] 查询 ${RECORD_NAME} 记录失败，跳过更新以防重复创建: ${ALL_RES}"
+    if ! printf "%s" "$ALL_RES" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+        log_msg "查询 ${RECORD_NAME} 记录失败，跳过更新以防重复创建: $(extract_cf_error "$ALL_RES")"
         return
     fi
 
@@ -157,11 +209,11 @@ sync_dns() {
     MATCHED_PROXIED=""
 
     while IFS= read -r LINE; do
-        REC_ID=$(printf "%s" "$LINE" | grep -Eo '"id":"[a-zA-Z0-9]+"' | head -n 1 | cut -d'"' -f4)
-        REC_NAME=$(printf "%s" "$LINE" | grep -Eo '"name":"[^"]*"' | head -n 1 | cut -d'"' -f4)
-        REC_TYPE=$(printf "%s" "$LINE" | grep -Eo '"type":"[A-Z]+"' | head -n 1 | cut -d'"' -f4)
-        REC_CONTENT=$(printf "%s" "$LINE" | grep -Eo '"content":"[^"]*"' | head -n 1 | cut -d'"' -f4)
-        REC_PROXIED=$(printf "%s" "$LINE" | grep -Eo '"proxied":(true|false)' | head -n 1 | cut -d':' -f2)
+        REC_ID=$(printf "%s" "$LINE" | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[a-zA-Z0-9]+"' | head -n 1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"//; s/"$//')
+        REC_NAME=$(printf "%s" "$LINE" | grep -Eo '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"name"[[:space:]]*:[[:space:]]*"//; s/"$//')
+        REC_TYPE=$(printf "%s" "$LINE" | grep -Eo '"type"[[:space:]]*:[[:space:]]*"[A-Z]+"' | head -n 1 | sed 's/.*"type"[[:space:]]*:[[:space:]]*"//; s/"$//')
+        REC_CONTENT=$(printf "%s" "$LINE" | grep -Eo '"content"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"content"[[:space:]]*:[[:space:]]*"//; s/"$//')
+        REC_PROXIED=$(printf "%s" "$LINE" | grep -Eo '"proxied"[[:space:]]*:[[:space:]]*(true|false)' | head -n 1 | sed 's/.*"proxied"[[:space:]]*:[[:space:]]*//')
 
         [ -z "$REC_ID" ] || [ -z "$REC_TYPE" ] && continue
         # 二次核对记录名必须与目标子域名完全一致，绝不误删其他域名
@@ -184,33 +236,33 @@ sync_dns() {
     PAYLOAD="{\"type\":\"${TARGET_TYPE}\",\"name\":\"${RECORD_NAME}\",\"content\":\"${NEW_IP}\",\"ttl\":60,\"proxied\":false}"
 
     if [ -z "$MATCHED_ID" ]; then
-        CREATE_RES=$(curl -sSL --connect-timeout 15 -X POST \
+        CREATE_RES=$(curl -sSL --retry 2 --connect-timeout 15 -X POST \
             "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records" \
             -H "Authorization: Bearer ${CF_API_TOKEN}" \
             -H "Content-Type: application/json" \
             --data "$PAYLOAD")
 
-        if printf "%s" "$CREATE_RES" | grep -q '"success":true'; then
-            echo "[$(date '+%F %T')] 创建成功 ${RECORD_NAME} (${TARGET_TYPE}) -> ${NEW_IP}"
+        if printf "%s" "$CREATE_RES" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+            log_msg "创建成功 ${RECORD_NAME} (${TARGET_TYPE}) -> ${NEW_IP}"
         else
-            echo "[$(date '+%F %T')] 创建失败 ${RECORD_NAME}: ${CREATE_RES}"
+            log_msg "创建失败 ${RECORD_NAME}: $(extract_cf_error "$CREATE_RES")"
         fi
     else
         if [ "$MATCHED_CONTENT" = "$NEW_IP" ] && [ "$MATCHED_PROXIED" = "false" ]; then
-            echo "[$(date '+%F %T')] 无需更新 ${RECORD_NAME}: 当前已是 ${NEW_IP}"
+            log_msg "无需更新 ${RECORD_NAME}: 当前已是 ${NEW_IP}"
             return
         fi
 
-        UPDATE_RES=$(curl -sSL --connect-timeout 15 -X PATCH \
+        UPDATE_RES=$(curl -sSL --retry 2 --connect-timeout 15 -X PATCH \
             "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${MATCHED_ID}" \
             -H "Authorization: Bearer ${CF_API_TOKEN}" \
             -H "Content-Type: application/json" \
             --data "$PAYLOAD")
 
-        if printf "%s" "$UPDATE_RES" | grep -q '"success":true'; then
-            echo "[$(date '+%F %T')] 更新成功 ${RECORD_NAME}: ${MATCHED_CONTENT} -> ${NEW_IP}"
+        if printf "%s" "$UPDATE_RES" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+            log_msg "更新成功 ${RECORD_NAME}: ${MATCHED_CONTENT} -> ${NEW_IP}"
         else
-            echo "[$(date '+%F %T')] 更新失败 ${RECORD_NAME}: ${UPDATE_RES}"
+            log_msg "更新失败 ${RECORD_NAME}: $(extract_cf_error "$UPDATE_RES")"
         fi
     fi
 }
@@ -223,15 +275,35 @@ ensure_cron() {
             [ -n "$EXISTING_CRON" ] && printf "%s\n" "$EXISTING_CRON"
             printf "%s\n" "$TARGET_CRON"
         } | crontab -
+        log_msg "已自动设置每 30 分钟定时任务（日志: ${LOG_FILE}）"
+    fi
 
+    # 兼容 Alpine / Debian / Ubuntu 及精简 LXC 容器，确保后台 cron 守护进程存活
+    if ! ps -ef 2>/dev/null | grep -E '[c]rond|[c]ron' >/dev/null 2>&1; then
         if command -v rc-service >/dev/null 2>&1; then
             rc-service crond start >/dev/null 2>&1
             rc-update add crond default >/dev/null 2>&1
         elif command -v systemctl >/dev/null 2>&1; then
             systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1
         fi
-        echo "[$(date '+%F %T')] 已自动设置每 30 分钟定时任务（日志: ${LOG_FILE}）"
+        if ! ps -ef 2>/dev/null | grep -E '[c]rond|[c]ron' >/dev/null 2>&1; then
+            if command -v crond >/dev/null 2>&1; then
+                crond >/dev/null 2>&1
+            elif command -v cron >/dev/null 2>&1; then
+                cron >/dev/null 2>&1
+            fi
+        fi
     fi
+}
+
+test_connectivity() {
+    echo ""
+    echo "正在检测网络与数据源连通性..."
+    UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    CODE_SRC=$(curl -sSL -o /dev/null -w "%{http_code}" -A "$UA" --connect-timeout 10 "https://v2rayssr.com/cfip/")
+    CODE_CF=$(curl -sSL -o /dev/null -w "%{http_code}" --connect-timeout 10 "https://api.cloudflare.com/client/v4/ips")
+    echo "  优选数据源 (v2rayssr.com/cfip/): HTTP ${CODE_SRC}（200 为正常，403 为当前共享 IP 被盾）"
+    echo "  Cloudflare 官方 API 接口状态:   HTTP ${CODE_CF}（200 为正常）"
 }
 
 run_sync() {
@@ -240,16 +312,21 @@ run_sync() {
         init_config
     fi
 
+    acquire_lock
+
     URL="https://v2rayssr.com/cfip/"
     UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    TMP_HTML="/tmp/cfip_page_$$.html"
 
-    HTML=$(curl -fsSL -A "$UA" --connect-timeout 15 "$URL")
-    if [ -z "$HTML" ]; then
-        echo "[$(date '+%F %T')] 获取优选页面失败，请确认当前服务器位于海外"
+    HTTP_CODE=$(curl -sSL --retry 2 --retry-delay 2 -A "$UA" --connect-timeout 15 -w "%{http_code}" "$URL" -o "$TMP_HTML")
+    if [ "$HTTP_CODE" != "200" ] || [ ! -s "$TMP_HTML" ]; then
+        rm -f "$TMP_HTML"
+        log_msg "获取优选页面失败 (HTTP状态码: ${HTTP_CODE:-超时})，若为 403 说明共享 IP 临时触发防火墙"
         exit 1
     fi
 
-    ROWS=$(printf "%s" "$HTML" | tr '\n\r' ' ' | sed 's/<\/tr>/\n/g; s/<[^>]*>/ /g')
+    ROWS=$(tr '\n\r' ' ' < "$TMP_HTML" | sed 's/<\/tr>/\n/g; s/<[^>]*>/ /g')
+    rm -f "$TMP_HTML"
 
     IP_CM=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+移动[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
     IP_CU=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+联通[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
@@ -263,13 +340,33 @@ run_sync() {
 
     ensure_cron
 
-    # 自动裁剪日志文件，仅保留最近 500 行，避免占用磁盘
+    # 自动裁剪日志文件，仅保留最近 500 行，避免占用小容量容器磁盘
     if [ -f "$LOG_FILE" ]; then
         tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
     fi
 }
 
-# 命令行直接参数入口（兼容 crontab 静默执行与快捷命令）
+uninstall_all() {
+    printf "确认删除本地配置、日志、定时任务及脚本文件吗？[y/N]: "
+    read -r CONFIRM
+    case "$CONFIRM" in
+        y|Y)
+            EXISTING_CRON=$(crontab -l 2>/dev/null | grep -Fv "$SCRIPT_PATH")
+            if [ -n "$EXISTING_CRON" ]; then
+                printf "%s\n" "$EXISTING_CRON" | crontab -
+            else
+                crontab -r 2>/dev/null
+            fi
+            rm -f "$CONFIG_FILE" "$LOG_FILE" "$LOCK_FILE" "$SCRIPT_PATH"
+            echo "已彻底卸载（Cloudflare 上已生成的解析记录不会被删除）。"
+            exit 0
+            ;;
+        *)
+            echo "已取消卸载。"
+            ;;
+    esac
+}
+
 case "$1" in
     update)
         update_script
@@ -287,20 +384,17 @@ case "$1" in
         ;;
 esac
 
-# 非交互环境（如定时任务直接调用无参数脚本）直接执行同步
 if [ ! -t 0 ]; then
     run_sync
     exit 0
 fi
 
-# 首次运行尚未配置时直接进入初始化并同步
 if [ ! -f "$CONFIG_FILE" ]; then
     init_config
     run_sync
     exit 0
 fi
 
-# 交互式管理菜单
 while true; do
     . "$CONFIG_FILE"
     echo ""
@@ -311,11 +405,13 @@ while true; do
     echo "  1. 立即执行一次优选 IP 同步"
     echo "  2. 重新配置（修改区域 ID / Token / 主域名）"
     echo "  3. 一键更新最新脚本（从 GitHub 拉取）"
-    echo "  4. 查看定时任务与当前绑定域名"
+    echo "  4. 查看定时任务、进程状态与受管域名"
     echo "  5. 查看最近同步日志"
+    echo "  6. 检测数据源与 CF API 连通性"
+    echo "  7. 卸载脚本与定时任务"
     echo "  0. 退出"
     echo "----------------------------------------"
-    printf "请选择操作 [0-5]: "
+    printf "请选择操作 [0-7]: "
     read -r CHOICE
     case "$CHOICE" in
         1)
@@ -339,6 +435,9 @@ while true; do
             echo ""
             echo "当前定时任务："
             crontab -l 2>/dev/null | grep "$SCRIPT_PATH" || echo "  未检测到定时任务"
+            echo ""
+            echo "定时服务进程："
+            ps -ef 2>/dev/null | grep -E '[c]rond|[c]ron' || echo "  警告: 未检测到运行中的 cron 进程"
             ;;
         5)
             echo ""
@@ -347,6 +446,12 @@ while true; do
             else
                 echo "暂无日志记录。"
             fi
+            ;;
+        6)
+            test_connectivity
+            ;;
+        7)
+            uninstall_all
             ;;
         0)
             exit 0
