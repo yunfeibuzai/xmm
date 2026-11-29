@@ -109,8 +109,8 @@ is_valid_ipv4() {
 is_valid_ipv6() {
     case "$1" in
         *:::*) return 1 ;;
-        *:*:*)
-            printf "%s" "$1" | grep -Eq '^[0-9a-fA-F:]{6,39}$'
+        [0-9a-fA-F]*:*:*)
+            printf "%s" "$1" | grep -Eq '^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}){1,6}$'
             ;;
         *) return 1 ;;
     esac
@@ -341,14 +341,22 @@ sync_dns() {
 }
 
 ensure_cron() {
+    # 修复 Alpine BusyBox crontab 报错 /root/.cache/crontab: No such file or directory
+    mkdir -p "${HOME:-/root}/.cache" /var/spool/cron/crontabs 2>/dev/null
+
     TARGET_CRON="*/30 * * * * /bin/sh ${SCRIPT_PATH} run >> ${LOG_FILE} 2>&1"
     if ! crontab -l 2>/dev/null | grep -Fq "$TARGET_CRON"; then
         EXISTING_CRON=$(crontab -l 2>/dev/null | grep -Fv "$SCRIPT_PATH")
         {
             [ -n "$EXISTING_CRON" ] && printf "%s\n" "$EXISTING_CRON"
             printf "%s\n" "$TARGET_CRON"
-        } | crontab -
-        log_msg "已开启每 30 分钟自动同步定时任务（日志: ${LOG_FILE}）"
+        } | crontab - 2>/dev/null
+
+        if crontab -l 2>/dev/null | grep -Fq "$TARGET_CRON"; then
+            log_msg "已开启每 30 分钟自动同步定时任务（日志: ${LOG_FILE}）"
+        else
+            log_msg "错误: 定时任务写入失败，请检查当前容器是否有 crontab 权限"
+        fi
     fi
 
     if ! is_cron_running; then
@@ -369,9 +377,10 @@ ensure_cron() {
 }
 
 remove_cron() {
+    mkdir -p "${HOME:-/root}/.cache" 2>/dev/null
     EXISTING_CRON=$(crontab -l 2>/dev/null | grep -Fv "$SCRIPT_PATH")
     if [ -n "$EXISTING_CRON" ]; then
-        printf "%s\n" "$EXISTING_CRON" | crontab -
+        printf "%s\n" "$EXISTING_CRON" | crontab - 2>/dev/null
     else
         crontab -r 2>/dev/null
     fi
@@ -447,19 +456,17 @@ run_sync() {
     IP_CM=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+移动[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
     IP_CU=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+联通[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
     IP_CT=$(printf "%s\n" "$ROWS" | grep -E '(^|[[:space:]])[0-9]+[[:space:]]+电信[[:space:]]' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)
-    IP_V6=$(printf "%s\n" "$ROWS" | grep -Ei '(^|[[:space:]])[0-9]+[[:space:]]+IPv6[[:space:]]' | grep -Eo '([0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F:]{1,39}|[0-9a-fA-F:]*::[0-9a-fA-F:]+' | head -n 1)
+    IP_V6=$(printf "%s\n" "$ROWS" | grep -Ei '(^|[[:space:]])[0-9]+[[:space:]]+IPv6[[:space:]]' | grep -Eo '([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,6}(:[0-9a-fA-F]{1,4}){1,6}' | head -n 1)
 
     sync_dns "$DOMAIN_CM" "A"    "$IP_CM"
     sync_dns "$DOMAIN_CU" "A"    "$IP_CU"
     sync_dns "$DOMAIN_CT" "A"    "$IP_CT"
     sync_dns "$DOMAIN_V6" "AAAA" "$IP_V6"
 
-    # 若未处于手动停止状态，则确保定时任务存在
     if [ "$PAUSED" != "1" ]; then
         ensure_cron
     fi
 
-    # 自动裁剪日志文件，仅保留最近 500 行，避免占用小容量容器磁盘
     if [ -f "$LOG_FILE" ]; then
         tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
     fi
