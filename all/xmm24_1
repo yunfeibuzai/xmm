@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # =================================================================
-# 麦卖云 (Maimai Cloud) - V2bX 多节点独立 S5 落地调度器 (v3.1.0-Pro)
+# 麦卖云 (Maimai Cloud) - V2bX 多节点独立 S5 落地调度器 (v3.2.0-Pro)
 # 路径：all/xmm24_1
-# 特性: 完美兼容 port_*.json 隔离、自动复用本机证书、精准匹配入站端口标签
+# 特性: 完美兼容 port_*.json 隔离、自动复用本机证书、精准匹配 V2bX 入站标签
 # =================================================================
-sh_ver="3.1.0-Pro"
+sh_ver="3.2.0-Pro"
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # 0. POSIX /bin/sh 自愈引导
 if [ -z "$BASH_VERSION" ]; then
@@ -74,7 +76,50 @@ is_multi_mode() {
     return 1
 }
 
-# 按监听端口隔离同步并重启 (与 xmm2 / xmm12 完全一致，保留证书复用与熔断)
+ensure_systemd_template() {
+    [[ -f /etc/systemd/system/v2bx@.service ]] && return
+    local mem_env="" cpu_quota="" nice_val="" mem_high="" mem_max=""
+    if [[ -f /etc/systemd/system/V2bX.service ]]; then
+        mem_env=$(grep '^Environment="GOMEMLIMIT=' /etc/systemd/system/V2bX.service | head -n1)
+        cpu_quota=$(grep '^CPUQuota=' /etc/systemd/system/V2bX.service | head -n1)
+        nice_val=$(grep '^Nice=' /etc/systemd/system/V2bX.service | head -n1)
+        mem_high=$(grep '^MemoryHigh=' /etc/systemd/system/V2bX.service | head -n1)
+        mem_max=$(grep '^MemoryMax=' /etc/systemd/system/V2bX.service | head -n1)
+    fi
+
+    cat << EOF > /etc/systemd/system/v2bx@.service
+[Unit]
+Description=V2bX Isolated Instance (%i)
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+ExecStart=/usr/local/V2bX/V2bX server -c /etc/V2bX/nodes/%i.json -w
+Restart=always
+RestartSec=5
+User=root
+LimitNOFILE=1048576
+LimitNPROC=51200
+Environment="XRAY_DNS_PATH=/etc/V2bX/dns.json"
+Environment="SING_DNS_PATH=/etc/V2bX/sing_dns.json"
+EOF
+    if [[ -n "$mem_env" ]]; then
+        {
+            echo "$mem_env"
+            echo 'Environment="GOGC=50"'
+            [[ -n "$cpu_quota" ]] && echo "$cpu_quota"
+            [[ -n "$nice_val" ]] && echo "$nice_val"
+            [[ -n "$mem_high" ]] && echo "$mem_high"
+            [[ -n "$mem_max" ]] && echo "$mem_max"
+            echo "OOMScoreAdjust=-100"
+        } >> /etc/systemd/system/v2bx@.service
+    fi
+    echo -e "[Install]\nWantedBy=multi-user.target" >> /etc/systemd/system/v2bx@.service
+    systemctl daemon-reload
+}
+
 sync_and_restart_multi() {
     mkdir -p /etc/V2bX/nodes /var/log/V2bX
     rm -f /etc/V2bX/nodes/node_*.json /etc/V2bX/nodes/port_*.json
@@ -245,6 +290,7 @@ PYEOF
     fi
 
     if is_systemd; then
+        ensure_systemd_template
         systemctl disable --now V2bX.service >/dev/null 2>&1
         systemctl mask V2bX.service >/dev/null 2>&1
         for old_srv in /etc/systemd/system/multi-user.target.wants/v2bx@*.service; do
@@ -574,9 +620,9 @@ s5_port = int(os.environ['S5_PORT'])
 s5_user = os.environ['S5_USER']
 s5_pass = os.environ['S5_PASS']
 
-# 查询面板获取该节点的实际监听端口与 ListenIP，用于生成 V2bX 真实的 inboundTag ({NodeType}_{ListenIP}_{Port})
 listen_ip = '0.0.0.0'
 remote_port = ''
+api_host_raw = ''
 try:
     raw_cfg = open(cfg_file, encoding='utf-8').read()
     try: m_cfg = json.loads(raw_cfg)
@@ -584,7 +630,8 @@ try:
     for n in m_cfg.get('Nodes', []):
         if str(n.get('NodeID')) == str(nid):
             listen_ip = n.get('ListenIP') or '0.0.0.0'
-            ah = str(n.get('ApiHost', '')).rstrip('/')
+            api_host_raw = str(n.get('ApiHost', '')).strip()
+            ah = api_host_raw.rstrip('/')
             ak = str(n.get('ApiKey', ''))
             if ah and ak:
                 ctx = ssl.create_default_context()
@@ -600,7 +647,6 @@ try:
 except Exception:
     pass
 
-# 1. 维护 outbounds (完整保留 IPv4_out 与 block)
 existing_outs = []
 if os.path.exists(out_file):
     try:
@@ -643,7 +689,6 @@ with open(tmp_out, 'w', encoding='utf-8') as f:
     json.dump(final_outbounds, f, indent=2, ensure_ascii=False)
 os.replace(tmp_out, out_file)
 
-# 2. 维护 routes (涵盖 V2bX 全部入站命名格式)
 routes = {'domainStrategy': 'AsIs', 'rules': []}
 if os.path.exists(route_file):
     try:
@@ -657,6 +702,7 @@ other_rules = [
     if r.get('outboundTag') not in [target_tag, 'block', 'maimai-default-block']
 ]
 
+# 覆盖 V2bX 官方标准 [ApiHost]-NodeType:NodeID 及各类兼容入站标签
 tag_candidates = [
     nid,
     f'node_{nid}',
@@ -670,6 +716,11 @@ tag_candidates = [
     f'{ntype.lower()}_{nid}_xhttp',
     f'{ntype.lower()}_{nid}_httpupgrade'
 ]
+if api_host_raw:
+    for h_ver in sorted(set([api_host_raw, api_host_raw.rstrip('/')])):
+        for t_ver in sorted(set([ntype, ntype.lower(), ntype.upper(), ntype.capitalize()])):
+            tag_candidates.append(f'[{h_ver}]-{t_ver}:{nid}')
+
 if remote_port:
     for lip in sorted(set([listen_ip, '0.0.0.0', '::'])):
         tag_candidates.extend([
