@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =================================================================
-# 麦卖云 (Maimai Cloud) - V2bX 多节点独立 S5 落地调度器 (v3.2.0-Pro)
+# 麦卖云 (Maimai Cloud) - V2bX 多节点独立 S5 落地调度器 (v3.3.0-Pro)
 # 路径：all/xmm24_1
-# 特性: 完美兼容 port_*.json 隔离、自动复用本机证书、精准匹配 V2bX 入站标签
+# 特性: 同时支持 Xray 与 Sing-box (Hy2/TUIC/AnyTLS等) 按节点独立分流 S5
 # =================================================================
-sh_ver="3.2.0-Pro"
+sh_ver="3.3.0-Pro"
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
@@ -37,6 +37,7 @@ CONFIG_FILE="/etc/V2bX/config.json"
 OUTBOUND_FILE="/etc/V2bX/custom_outbound.json"
 ROUTE_FILE="/etc/V2bX/route.json"
 DNS_FILE="/etc/V2bX/dns.json"
+SING_ORIGIN_FILE="/etc/V2bX/sing_origin.json"
 
 is_systemd() {
     command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
@@ -376,8 +377,9 @@ restart_v2bx() {
 }
 
 ensure_core_paths() {
-    local target_level="${1:-info}"
-    export CONFIG_FILE OUTBOUND_FILE ROUTE_FILE DNS_FILE TARGET_LEVEL="$target_level"
+    local target_core="${1:-xray}"
+    local target_level="${2:-info}"
+    export CONFIG_FILE OUTBOUND_FILE ROUTE_FILE DNS_FILE SING_ORIGIN_FILE TARGET_CORE="$target_core" TARGET_LEVEL="$target_level"
     python3 -c "
 import json, re, os, sys
 
@@ -385,6 +387,8 @@ cfg_path = os.environ['CONFIG_FILE']
 out_path = os.environ['OUTBOUND_FILE']
 route_path = os.environ['ROUTE_FILE']
 dns_path = os.environ['DNS_FILE']
+sing_path = os.environ['SING_ORIGIN_FILE']
+t_core = os.environ['TARGET_CORE'].lower()
 t_level = os.environ['TARGET_LEVEL']
 
 try:
@@ -396,7 +400,8 @@ try:
     changed = False
 
     for core in cfg.get('Cores', []):
-        if core.get('Type', '').lower() == 'xray':
+        ctype = core.get('Type', '').lower()
+        if t_core == 'xray' and ctype == 'xray':
             if core.get('OutboundConfigPath') != out_path:
                 core['OutboundConfigPath'] = out_path
                 changed = True
@@ -411,6 +416,10 @@ try:
             if core['Log'].get('Level', '').lower() != t_level:
                 core['Log']['Level'] = t_level
                 changed = True
+        elif t_core == 'sing' and ctype == 'sing':
+            if core.get('OriginalPath') != sing_path:
+                core['OriginalPath'] = sing_path
+                changed = True
 
     if changed:
         tmp_file = cfg_path + '.tmp'
@@ -424,13 +433,14 @@ except Exception as e:
 }
 
 list_nodes() {
-    export CONFIG_FILE ROUTE_FILE OUTBOUND_FILE
+    export CONFIG_FILE ROUTE_FILE OUTBOUND_FILE SING_ORIGIN_FILE
     python3 -c "
 import json, re, os
 
 cfg_path = os.environ['CONFIG_FILE']
 route_path = os.environ['ROUTE_FILE']
 out_path = os.environ['OUTBOUND_FILE']
+sing_path = os.environ['SING_ORIGIN_FILE']
 
 try:
     if not os.path.exists(cfg_path):
@@ -449,17 +459,18 @@ try:
         exit(0)
 
     s5_routed = set()
+    s5_endpoints = {}
+
     if os.path.exists(route_path):
         try:
             r_data = json.loads(open(route_path, encoding='utf-8').read())
             for r in r_data.get('rules', []):
-                otag = r.get('outboundTag', '')
+                otag = str(r.get('outboundTag', ''))
                 if otag.startswith('s5-out-'):
                     s5_routed.add(otag.replace('s5-out-', ''))
         except Exception:
             pass
 
-    s5_endpoints = {}
     if os.path.exists(out_path):
         try:
             o_data = json.loads(open(out_path, encoding='utf-8').read())
@@ -472,12 +483,26 @@ try:
         except Exception:
             pass
 
+    if os.path.exists(sing_path):
+        try:
+            s_data = json.loads(open(sing_path, encoding='utf-8').read())
+            for r in s_data.get('route', {}).get('rules', []):
+                otag = str(r.get('outbound', ''))
+                if otag.startswith('s5-out-'):
+                    s5_routed.add(otag.replace('s5-out-', ''))
+            for o in s_data.get('outbounds', []):
+                tag = str(o.get('tag', ''))
+                if tag.startswith('s5-out-') and o.get('type') == 'socks':
+                    s5_endpoints[tag.replace('s5-out-', '')] = f\"{o.get('server')}:{o.get('server_port')}\"
+        except Exception:
+            pass
+
     for idx, node in enumerate(nodes):
         nid = str(node.get('NodeID', '未知'))
         core = node.get('Core', 'xray')
         ntype = node.get('NodeType', '未知')
-        if core.lower() != 'xray':
-            status = '\033[0;33m非Xray内核(不支持S5分流)\033[0m'
+        if core.lower() not in ('xray', 'sing'):
+            status = '\033[0;33m独立Hy2内核(请用xmm_24)\033[0m'
         elif nid in s5_routed:
             ep = s5_endpoints.get(nid, '')
             status = f'\033[0;32mS5已落地 ({ep})\033[0m'
@@ -549,10 +574,11 @@ EOF
     TARGET_NID=$(echo "$TARGET_LINE" | cut -d'|' -f2)
     TARGET_TYPE=$(echo "$TARGET_LINE" | cut -d'|' -f3)
     TARGET_CORE=$(echo "$TARGET_LINE" | cut -d'|' -f4)
+    TARGET_CORE_LOW="${TARGET_CORE,,}"
 
-    if [ "${TARGET_CORE,,}" != "xray" ]; then
-        echo -e "\n${RED}⚠️ 拦截提示：节点 [NodeID: ${TARGET_NID}] 当前使用的内核是 [${TARGET_CORE}]！${NC}"
-        echo -e "${YELLOW}Xray 路由分流仅支持 Xray 内核；若需让 Hysteria2 / Sing-box 走 S5，请使用底层透明劫持版 (all/xmm_24)。${NC}"
+    if [[ "$TARGET_CORE_LOW" != "xray" && "$TARGET_CORE_LOW" != "sing" ]]; then
+        echo -e "\n${RED}⚠️ 拦截提示：节点 [NodeID: ${TARGET_NID}] 使用的是独立 [${TARGET_CORE}] 内核！${NC}"
+        echo -e "${YELLOW}独立 hysteria2 核心不支持内核级路由分流，请返回上一级使用底层透明劫持版 (all/xmm_24)。${NC}"
         return 1
     fi
 
@@ -562,6 +588,12 @@ EOF
     read -rp "S5 端口: " RAW_PORT < /dev/tty
     read -rp "S5 用户名 (无则直接回车): " S5_USER < /dev/tty
     read -rp "S5 密码 (无则直接回车): " S5_PASS < /dev/tty
+
+    local SING_TCP_ONLY="n"
+    if [ "$TARGET_CORE_LOW" = "sing" ]; then
+        read -rp "是否限制 S5 仅走 TCP (若你的 S5 不支持 UDP 转发，选 Y 可防止 QUIC 网页卡顿)？[y/N]: " tcp_ans < /dev/tty
+        [[ "$tcp_ans" =~ ^[Yy]$ ]] && SING_TCP_ONLY="y"
+    fi
 
     CLEAN_HOST=$(echo "$RAW_HOST" | tr -d ' ' | sed -E 's#^[a-zA-Z0-9]+://##; s#/.*$##')
     if [[ "$CLEAN_HOST" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
@@ -600,10 +632,10 @@ EOF
         [[ ! "$force_write" =~ ^[Yy]$ ]] && { echo "已取消部署。"; return; }
     fi
 
-    ensure_core_paths "info" || return 1
+    ensure_core_paths "$TARGET_CORE_LOW" "info" || return 1
 
-    export S5_HOST S5_PORT S5_USER S5_PASS TARGET_NID TARGET_TYPE
-    export CONFIG_FILE OUTBOUND_FILE ROUTE_FILE
+    export S5_HOST S5_PORT S5_USER S5_PASS TARGET_NID TARGET_TYPE TARGET_CORE_LOW SING_TCP_ONLY
+    export CONFIG_FILE OUTBOUND_FILE ROUTE_FILE SING_ORIGIN_FILE
 
     python3 -c "
 import json, os, re, urllib.request, urllib.parse, ssl
@@ -611,8 +643,11 @@ import json, os, re, urllib.request, urllib.parse, ssl
 cfg_file = os.environ['CONFIG_FILE']
 out_file = os.environ['OUTBOUND_FILE']
 route_file = os.environ['ROUTE_FILE']
+sing_file = os.environ['SING_ORIGIN_FILE']
 nid = os.environ['TARGET_NID']
 ntype = os.environ['TARGET_TYPE']
+t_core = os.environ['TARGET_CORE_LOW']
+sing_tcp_only = os.environ['SING_TCP_ONLY']
 target_tag = f's5-out-{nid}'
 
 s5_host = os.environ['S5_HOST']
@@ -647,6 +682,63 @@ try:
 except Exception:
     pass
 
+# 分支 A: Sing-box 内核 (写入 /etc/V2bX/sing_origin.json)
+if t_core == 'sing':
+    s_cfg = {'outbounds': [{'type': 'direct', 'tag': 'direct'}], 'route': {'rules': [], 'final': 'direct'}}
+    if os.path.exists(sing_file):
+        try:
+            loaded = json.loads(open(sing_file, encoding='utf-8').read())
+            if isinstance(loaded, dict):
+                s_cfg.update(loaded)
+        except Exception:
+            pass
+
+    outs = s_cfg.get('outbounds') or []
+    if not any(o.get('tag') == 'direct' for o in outs):
+        outs.insert(0, {'type': 'direct', 'tag': 'direct'})
+    outs = [o for o in outs if o.get('tag') != target_tag]
+
+    new_sing_s5 = {
+        'type': 'socks',
+        'tag': target_tag,
+        'server': s5_host,
+        'server_port': s5_port,
+        'version': '5'
+    }
+    if s5_user:
+        new_sing_s5['username'] = s5_user
+        new_sing_s5['password'] = s5_pass
+    if sing_tcp_only == 'y':
+        new_sing_s5['network'] = 'tcp'
+
+    outs.append(new_sing_s5)
+    s_cfg['outbounds'] = outs
+
+    sing_inbounds = []
+    if api_host_raw:
+        for h_ver in sorted(set([api_host_raw, api_host_raw.rstrip('/')])):
+            for t_ver in sorted(set([ntype, ntype.lower(), ntype.upper(), ntype.capitalize()])):
+                sing_inbounds.append(f'[{h_ver}]-{t_ver}:{nid}')
+    if not sing_inbounds:
+        sing_inbounds = [f'{ntype.lower()}:{nid}', str(nid)]
+
+    route_obj = s_cfg.get('route') or {}
+    rules = [r for r in (route_obj.get('rules') or []) if r.get('outbound') != target_tag]
+    rules.insert(0, {
+        'inbound': sing_inbounds,
+        'outbound': target_tag
+    })
+    route_obj['rules'] = rules
+    route_obj.setdefault('final', 'direct')
+    s_cfg['route'] = route_obj
+
+    tmp_s = sing_file + '.tmp'
+    with open(tmp_s, 'w', encoding='utf-8') as f:
+        json.dump(s_cfg, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_s, sing_file)
+    exit(0)
+
+# 分支 B: Xray 内核 (写入 custom_outbound.json + route.json)
 existing_outs = []
 if os.path.exists(out_file):
     try:
@@ -702,7 +794,6 @@ other_rules = [
     if r.get('outboundTag') not in [target_tag, 'block', 'maimai-default-block']
 ]
 
-# 覆盖 V2bX 官方标准 [ApiHost]-NodeType:NodeID 及各类兼容入站标签
 tag_candidates = [
     nid,
     f'node_{nid}',
@@ -766,7 +857,7 @@ os.replace(tmp_route, route_file)
 
     if [ $? -eq 0 ]; then
         restart_v2bx
-        echo -e "\n${GREEN}✅ 节点 [NodeID: ${TARGET_NID}] 专属落地配置成功！${NC}"
+        echo -e "\n${GREEN}✅ 节点 [NodeID: ${TARGET_NID} / ${TARGET_CORE}] 专属 S5 落地配置成功！${NC}"
         echo -e "${CYAN}入站匹配: NodeID ${TARGET_NID} ➔ 专属出站: s5-out-${TARGET_NID} (${S5_HOST}:${S5_PORT})${NC}"
         echo -e "${GREEN}V2bX 服务已自适应重载生效。${NC}"
     else
@@ -801,21 +892,22 @@ EOF
     TARGET_NID=$(echo "$NODE_RAW" | sed -n "${R_IDX}p" | cut -d'|' -f2)
     TARGET_TAG="s5-out-${TARGET_NID}"
 
-    export OUTBOUND_FILE ROUTE_FILE TARGET_TAG
+    export OUTBOUND_FILE ROUTE_FILE SING_ORIGIN_FILE TARGET_TAG
 
-    REMAIN_S5=$(python3 -c "
+    REMAIN_XRAY_S5=$(python3 -c "
 import json, os
 
 out_file = os.environ['OUTBOUND_FILE']
 route_file = os.environ['ROUTE_FILE']
+sing_file = os.environ['SING_ORIGIN_FILE']
 target_tag = os.environ['TARGET_TAG']
-remain = 0
+remain_xray = 0
 
 if os.path.exists(out_file):
     try:
         outs = json.loads(open(out_file, encoding='utf-8').read())
         outs = [o for o in outs if o.get('tag') != target_tag]
-        remain = sum(1 for o in outs if str(o.get('tag', '')).startswith('s5-out-'))
+        remain_xray = sum(1 for o in outs if str(o.get('tag', '')).startswith('s5-out-'))
         tmp_out = out_file + '.tmp'
         with open(tmp_out, 'w', encoding='utf-8') as f:
             json.dump(outs, f, indent=2, ensure_ascii=False)
@@ -834,11 +926,24 @@ if os.path.exists(route_file):
     except Exception:
         pass
 
-print(remain)
+if os.path.exists(sing_file):
+    try:
+        sc = json.loads(open(sing_file, encoding='utf-8').read())
+        sc['outbounds'] = [o for o in (sc.get('outbounds') or []) if o.get('tag') != target_tag]
+        if 'route' in sc and isinstance(sc['route'], dict):
+            sc['route']['rules'] = [r for r in (sc['route'].get('rules') or []) if r.get('outbound') != target_tag]
+        tmp_s = sing_file + '.tmp'
+        with open(tmp_s, 'w', encoding='utf-8') as f:
+            json.dump(sc, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_s, sing_file)
+    except Exception:
+        pass
+
+print(remain_xray)
 ")
 
-    if [ "${REMAIN_S5:-0}" -eq 0 ]; then
-        ensure_core_paths "error" >/dev/null 2>&1
+    if [ "${REMAIN_XRAY_S5:-0}" -eq 0 ]; then
+        ensure_core_paths "xray" "error" >/dev/null 2>&1
     fi
 
     restart_v2bx
@@ -855,18 +960,18 @@ view_s5_purified_logs() {
 
     trap ':' INT
     if is_multi_mode && is_systemd; then
-        journalctl -u "v2bx@*" -n 150 -f --no-pager | grep $GREP_OPTS "s5-out|proxy|socks|accepted"
+        journalctl -u "v2bx@*" -n 150 -f --no-pager | grep $GREP_OPTS "s5-out|proxy|socks|accepted|outbound"
     elif is_systemd; then
-        journalctl -u V2bX -n 150 -f --no-pager | grep $GREP_OPTS "s5-out|proxy|socks|accepted"
+        journalctl -u V2bX -n 150 -f --no-pager | grep $GREP_OPTS "s5-out|proxy|socks|accepted|outbound"
     elif ls /var/log/V2bX/out_*.log /var/log/V2bX/access_*.log >/dev/null 2>&1; then
-        tail -n 150 -f /var/log/V2bX/out_*.log /var/log/V2bX/access_*.log 2>/dev/null | grep $GREP_OPTS "s5-out|proxy|socks|accepted"
+        tail -n 150 -f /var/log/V2bX/out_*.log /var/log/V2bX/access_*.log 2>/dev/null | grep $GREP_OPTS "s5-out|proxy|socks|accepted|outbound"
     else
         LOG_TARGET=""
         for f in /var/log/v2bx_out.log /var/log/V2bX.log /var/log/v2bx.log /etc/V2bX/v2bx.log /var/log/messages; do
             if [ -f "$f" ]; then LOG_TARGET="$f"; break; fi
         done
         if [ -n "$LOG_TARGET" ]; then
-            tail -n 150 -f "$LOG_TARGET" | grep $GREP_OPTS "s5-out|proxy|socks|accepted"
+            tail -n 150 -f "$LOG_TARGET" | grep $GREP_OPTS "s5-out|proxy|socks|accepted|outbound"
         else
             echo -e "${RED}未找到运行日志文件，请确认 V2bX 正在运行。${NC}"
         fi
@@ -876,54 +981,73 @@ view_s5_purified_logs() {
 }
 
 check_exit_ip() {
-    if [ ! -f "$OUTBOUND_FILE" ]; then
-        echo -e "${RED}尚未生成任何 S5 出口配置！${NC}"; return
-    fi
-
     echo -e "\n${CYAN}--- 正在逐个测试 S5 落地真实出口 IP (通过 socks5h 远端解析) ---${NC}"
-    export OUTBOUND_FILE
+    export OUTBOUND_FILE SING_ORIGIN_FILE
     python3 -c "
 import json, subprocess, os
 
-try:
-    outs = json.loads(open(os.environ['OUTBOUND_FILE'], encoding='utf-8').read())
-    s5_outs = [o for o in outs if str(o.get('tag', '')).startswith('s5-out-')]
-    if not s5_outs:
-        print('[\033[0;33m提示\033[0m] 当前没有正在运行的 S5 出口')
-        exit(0)
+items = []
 
-    for o in s5_outs:
-        tag = o['tag']
-        nid = tag.replace('s5-out-', '')
-        srv = o['settings']['servers'][0]
-        host = srv['address'].strip('[]')
-        port = srv['port']
-        users = srv.get('users', [])
-        user = users[0].get('user', '') if users else ''
-        passwd = users[0].get('pass', '') if users else ''
+out_f = os.environ['OUTBOUND_FILE']
+if os.path.exists(out_f):
+    try:
+        for o in json.loads(open(out_f, encoding='utf-8').read()):
+            tag = str(o.get('tag', ''))
+            if tag.startswith('s5-out-'):
+                srv = o['settings']['servers'][0]
+                users = srv.get('users', [])
+                items.append((
+                    'Xray',
+                    tag.replace('s5-out-', ''),
+                    srv['address'].strip('[]'),
+                    srv['port'],
+                    users[0].get('user', '') if users else '',
+                    users[0].get('pass', '') if users else ''
+                ))
+    except Exception:
+        pass
 
-        proxy_host = f'[{host}]' if ':' in host else host
-        proxy_url = f'socks5h://{proxy_host}:{port}'
+sing_f = os.environ['SING_ORIGIN_FILE']
+if os.path.exists(sing_f):
+    try:
+        for o in json.loads(open(sing_f, encoding='utf-8').read()).get('outbounds', []):
+            tag = str(o.get('tag', ''))
+            if tag.startswith('s5-out-') and o.get('type') == 'socks':
+                items.append((
+                    'Sing-box',
+                    tag.replace('s5-out-', ''),
+                    str(o.get('server', '')).strip('[]'),
+                    o.get('server_port', 0),
+                    o.get('username', ''),
+                    o.get('password', '')
+                ))
+    except Exception:
+        pass
 
-        cmd = ['curl', '-s', '--max-time', '8', '--proxy', proxy_url]
-        if user:
-            cmd.extend(['--proxy-user', f'{user}:{passwd}'])
-        cmd.append('https://api.ip.sb/geoip')
+if not items:
+    print('[\033[0;33m提示\033[0m] 当前没有任何已配置的 S5 出口')
+    exit(0)
 
-        try:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if res.returncode == 0 and res.stdout:
-                geo = json.loads(res.stdout)
-                ip = geo.get('ip', '未知')
-                country = geo.get('country', '')
-                isp = geo.get('isp', '')
-                print(f'[\033[0;32m节点 {nid}\033[0m] 出口 IP: \033[0;36m{ip}\033[0m | 地区: {country} ({isp})')
-            else:
-                print(f'[\033[0;31m节点 {nid}\033[0m] 目标代理 ({host}:{port}) 连通超时或鉴权失败')
-        except Exception:
-            print(f'[\033[0;31m节点 {nid}\033[0m] 探测失败')
-except Exception as e:
-    print('解析出错:', e)
+for core_name, nid, host, port, user, passwd in items:
+    proxy_host = f'[{host}]' if ':' in host else host
+    proxy_url = f'socks5h://{proxy_host}:{port}'
+    cmd = ['curl', '-s', '--max-time', '8', '--proxy', proxy_url]
+    if user:
+        cmd.extend(['--proxy-user', f'{user}:{passwd}'])
+    cmd.append('https://api.ip.sb/geoip')
+
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode == 0 and res.stdout:
+            geo = json.loads(res.stdout)
+            ip = geo.get('ip', '未知')
+            country = geo.get('country', '')
+            isp = geo.get('isp', '')
+            print(f'[\033[0;32m{core_name} 节点 {nid}\033[0m] 出口 IP: \033[0;36m{ip}\033[0m | 地区: {country} ({isp})')
+        else:
+            print(f'[\033[0;31m{core_name} 节点 {nid}\033[0m] 目标代理 ({host}:{port}) 连通超时或鉴权失败')
+    except Exception:
+        print(f'[\033[0;31m{core_name} 节点 {nid}\033[0m] 探测失败')
 "
 }
 
@@ -932,9 +1056,9 @@ while true; do
     is_multi_mode && MODE_LABEL="${MAGENTA}多进程隔离${NC}"
     echo -e "\n${CYAN}===========================================${NC}"
     echo -e "${GREEN}  麦卖云 (Maimai Cloud) - S5 落地调度器 v${sh_ver}${NC}"
-    echo -e "  运行模式: ${MODE_LABEL}"
+    echo -e "  运行模式: ${MODE_LABEL} | 支持: Xray & Sing-box"
     echo -e "${CYAN}===========================================${NC}"
-    echo "  1. 扫描节点并配置专属 S5 落地 (SOCKS5协议预检)"
+    echo "  1. 扫描节点并配置专属 S5 落地 (Xray & Sing-box)"
     echo "  2. 单独重置某个节点为原生直连 (解绑 S5)"
     echo "  3. 查看 S5 出站专属流量流水 (纯净提纯版)"
     echo "  4. 真实探测各节点 S5 落地出口 IP 与国家"
