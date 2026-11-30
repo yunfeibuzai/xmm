@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # =========================================================================
-#  麦卖云 (Maimai Cloud) - SOCKS5 底层透明劫持落地引擎 (v4.1.0-Ultimate)
+#  麦卖云 (Maimai Cloud) - SOCKS5 底层透明劫持落地引擎 (v4.2.1-Ultimate)
 #  路径：all/xmm_24
-#  适配: Debian / Ubuntu (Systemd) + Alpine (OpenRC) + 按端口隔离多进程 V2bX
+#  适配: Debian / Ubuntu (Systemd) + Alpine (OpenRC) + 单实例/全节点精准劫持
 # =========================================================================
-sh_ver="4.1.0-Ultimate"
+sh_ver="4.2.1-Ultimate"
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # 0. POSIX /bin/sh 自愈引导
 if [ -z "$BASH_VERSION" ]; then
@@ -77,6 +79,11 @@ ensure_base_deps() {
         elif [ "$PKG_MAN" == "yum" ]; then
             yum install -y python3 iptables iptables-services iproute curl wget procps-ng ca-certificates >/dev/null 2>&1
         fi
+    fi
+
+    if ! command -v iptables >/dev/null 2>&1; then
+        echo -e "${RED}❌ 致命错误: 当前系统无法安装或找不到 iptables 命令，无法启用透明劫持！${NC}"
+        exit 1
     fi
 }
 ensure_base_deps
@@ -192,48 +199,72 @@ restart_v2bx_all() {
     fi
 }
 
-# 绑定或解除 V2bX 专属用户组 (兼容 port_* 与 node_* 实例，不伤 SSH/隧道/探针)
+# 绑定或解除 V2bX 专属用户组 (支持 all_v2bx / single_inst / unbind)
 configure_v2bx_group() {
-    local mode="$1" # bind | unbind
-    if [ "$mode" == "bind" ]; then
-        getent group v2bx >/dev/null 2>&1 || groupadd -r v2bx 2>/dev/null || addgroup -S v2bx 2>/dev/null
-        if [ "$SYS_MAN" == "systemd" ]; then
-            for sf in /etc/systemd/system/V2bX.service /etc/systemd/system/v2bx@.service; do
-                [[ -f "$sf" ]] || continue
-                sed -i '/^Group=/d' "$sf"
-                sed -i '/^User=root/a Group=v2bx' "$sf"
-            done
-            systemctl daemon-reload 2>/dev/null
-        else
-            shopt -s nullglob
-            local rcs=(/etc/init.d/V2bX /etc/init.d/v2bx /etc/init.d/v2bx_port_* /etc/init.d/v2bx_node_* /etc/init.d/v2bx.port_* /etc/init.d/v2bx.node_* /etc/init.d/V2bX.node_*)
-            shopt -u nullglob
-            for rcf in "${rcs[@]}"; do
-                sed -i '/^command_user=/d' "$rcf"
-                sed -i '/^command=/a command_user="root:v2bx"' "$rcf"
-                chmod +x "$rcf"
-            done
-        fi
+    local mode="$1"        # all_v2bx | single_inst | unbind
+    local target_inst="$2" # 如 port_65001
+
+    if [ "$SYS_MAN" == "systemd" ]; then
+        for sf in /etc/systemd/system/V2bX.service /etc/systemd/system/v2bx@.service; do
+            [[ -f "$sf" ]] && sed -i '/^Group=v2bx/d' "$sf"
+        done
+        rm -rf /etc/systemd/system/v2bx@*.service.d/maimai-s5.conf 2>/dev/null
+        rmdir /etc/systemd/system/v2bx@*.service.d 2>/dev/null
     else
+        shopt -s nullglob
+        local rcs=(/etc/init.d/V2bX /etc/init.d/v2bx /etc/init.d/v2bx_port_* /etc/init.d/v2bx_node_* /etc/init.d/v2bx.port_* /etc/init.d/v2bx.node_* /etc/init.d/V2bX.node_*)
+        shopt -u nullglob
+        for rcf in "${rcs[@]}"; do
+            sed -i '/^command_user="root:v2bx"/d' "$rcf"
+            chmod +x "$rcf"
+        done
+    fi
+
+    if [ "$mode" == "unbind" ]; then
+        [ "$SYS_MAN" == "systemd" ] && systemctl daemon-reload 2>/dev/null
+        return
+    fi
+
+    getent group v2bx >/dev/null 2>&1 || groupadd -r v2bx 2>/dev/null || addgroup -S v2bx 2>/dev/null
+
+    if [ "$mode" == "single_inst" ] && [ -n "$target_inst" ]; then
         if [ "$SYS_MAN" == "systemd" ]; then
-            for sf in /etc/systemd/system/V2bX.service /etc/systemd/system/v2bx@.service; do
-                [[ -f "$sf" ]] || continue
-                sed -i '/^Group=v2bx/d' "$sf"
-            done
+            mkdir -p "/etc/systemd/system/v2bx@${target_inst}.service.d"
+            cat << EOF > "/etc/systemd/system/v2bx@${target_inst}.service.d/maimai-s5.conf"
+[Service]
+Group=v2bx
+EOF
             systemctl daemon-reload 2>/dev/null
         else
-            shopt -s nullglob
-            local rcs=(/etc/init.d/V2bX /etc/init.d/v2bx /etc/init.d/v2bx_port_* /etc/init.d/v2bx_node_* /etc/init.d/v2bx.port_* /etc/init.d/v2bx.node_* /etc/init.d/V2bX.node_*)
-            shopt -u nullglob
-            for rcf in "${rcs[@]}"; do
-                sed -i '/^command_user="root:v2bx"/d' "$rcf"
-                chmod +x "$rcf"
+            for rcf in "/etc/init.d/v2bx_${target_inst}" "/etc/init.d/v2bx.${target_inst}" "/etc/init.d/V2bX.${target_inst}"; do
+                if [[ -f "$rcf" ]]; then
+                    sed -i '/^command=/a command_user="root:v2bx"' "$rcf"
+                    chmod +x "$rcf"
+                fi
             done
         fi
+        return
+    fi
+
+    if [ "$SYS_MAN" == "systemd" ]; then
+        for sf in /etc/systemd/system/V2bX.service /etc/systemd/system/v2bx@.service; do
+            [[ -f "$sf" ]] || continue
+            sed -i '/^Group=/d' "$sf"
+            sed -i '/^\[Service\]/a Group=v2bx' "$sf"
+        done
+        systemctl daemon-reload 2>/dev/null
+    else
+        shopt -s nullglob
+        local rcs=(/etc/init.d/V2bX /etc/init.d/v2bx /etc/init.d/v2bx_port_* /etc/init.d/v2bx_node_* /etc/init.d/v2bx.port_* /etc/init.d/v2bx.node_* /etc/init.d/V2bX.node_*)
+        shopt -u nullglob
+        for rcf in "${rcs[@]}"; do
+            sed -i '/^command=/a command_user="root:v2bx"' "$rcf"
+            chmod +x "$rcf"
+        done
     fi
 }
 
-# ==================== 3. 透明重定向引擎部署 (Redsocks + Alpine Gost 自动兜底) ====================
+# ==================== 3. 透明重定向引擎部署 ====================
 install_and_start_redirector() {
     local s5_ip="$1" s5_port="$2" s5_user="$3" s5_pass="$4"
     local engine="none"
@@ -279,7 +310,7 @@ install_and_start_redirector() {
         if [ -x /usr/local/bin/gost_redir ]; then
             engine="gost"
         else
-            echo -e "${RED}❌ 透明重定向组件下载失败，已中止操作（未修改任何防火墙规则，网络完全安全）。${NC}"
+            echo -e "${RED}❌ 透明重定向组件下载失败，已中止操作（未修改任何防火墙规则）。${NC}"
             return 1
         fi
     fi
@@ -320,7 +351,7 @@ ${auth_block}
 }
 EOF
         chmod 600 /etc/redsocks.conf
-        exec_cmd="/usr/sbin/redsocks -c /etc/redsocks.conf"
+        exec_cmd="$(command -v redsocks) -c /etc/redsocks.conf"
     else
         local s5_uri="socks5://${s5_ip}:${s5_port}"
         if [ -n "$s5_user" ]; then
@@ -383,7 +414,6 @@ EOF
     sleep 1.5
     if ! ss -tln 2>/dev/null | grep -qE '127\.0\.0\.1:12345[[:space:]]'; then
         echo -e "${RED}❌ 致命错误: 本地透明代理端口 127.0.0.1:12345 未能成功启动监听！${NC}"
-        echo -e "${YELLOW}已触发安全熔断：未向内核注入任何 iptables 规则，您的服务器网络不受任何影响。${NC}"
         if [ "$SYS_MAN" == "systemd" ]; then
             journalctl -u maimai-s5-redir -n 10 --no-pager 2>/dev/null
         else
@@ -427,7 +457,6 @@ save_iptables_rules() {
 deploy_universal_hijack() {
     echo -e "${CYAN}--- 开始配置底层 S5 透明劫持 (零漏流+零断网版) ---${NC}"
 
-    # 仅清理旧 Xray 分节点 S5 规则，完整保留 route.json 的 BT 与内网黑洞防护
     if [ -f /etc/V2bX/route.json ]; then
         python3 -c "
 import json
@@ -469,14 +498,61 @@ except Exception:
     fi
 
     local scope_mode="global"
+    local target_inst=""
+    local scope_desc="全机全局 TCP 劫持"
+
     if [ "$has_owner_mod" -eq 1 ]; then
         echo -e "\n${CYAN}请选择劫持范围策略：${NC}"
-        echo -e "  ${GREEN}1. 精准劫持 V2bX 全部节点出站 (推荐)${NC} — 不影响 SSH、Cloudflare 隧道、探针监控与系统更新"
-        echo -e "  ${YELLOW}2. 全机全局 TCP 出站劫持${NC} — 整台小鸡所有程序全部强制走 S5 代理"
-        read -rp "请选择策略 [1-2] (默认 1): " sc_ans < /dev/tty
-        [[ "$sc_ans" != "2" ]] && scope_mode="v2bx_only"
+        if is_multi_mode; then
+            echo -e "  ${green}1. 精准劫持【指定单个隔离实例】${NC} — 实现单端口/单Hy2节点走 S5，其他节点保持直连"
+            echo -e "  ${cyan}2. 精准劫持【V2bX 全部节点出站】${NC} — 不影响 SSH、Cloudflare 隧道与探针监控"
+            echo -e "  ${yellow}3. 全机全局 TCP 出站劫持${NC} — 整台小鸡所有程序全部强制走 S5 代理"
+            read -rp "请选择策略 [1-3] (默认 1): " sc_ans < /dev/tty
+            [[ -z "$sc_ans" ]] && sc_ans="1"
+            if [ "$sc_ans" == "1" ]; then
+                shopt -s nullglob
+                local split_files=(/etc/V2bX/nodes/port_*.json /etc/V2bX/nodes/node_*.json)
+                shopt -u nullglob
+                if [ ${#split_files[@]} -gt 0 ]; then
+                    echo -e "\n${CYAN}请选择要走 S5 落地的隔离实例：${NC}"
+                    local k=1
+                    for sf in "${split_files[@]}"; do
+                        local nids; nids=$(python3 -c "import json; d=json.load(open('$sf')); print(','.join(str(n.get('NodeID')) for n in d.get('Nodes',[])))" 2>/dev/null)
+                        echo -e "  ${green}${k}.${NC} $(basename "$sf" .json) (NodeID: ${nids:-?})"
+                        ((k++))
+                    done
+                    read -rp "请输入实例序号 [1-$((k-1))] (默认 1): " inst_idx < /dev/tty
+                    [[ -z "$inst_idx" ]] && inst_idx="1"
+                    if [[ "$inst_idx" =~ ^[1-9][0-9]*$ ]] && [ "$inst_idx" -lt "$k" ]; then
+                        target_inst=$(basename "${split_files[$((inst_idx-1))]}" .json)
+                        scope_mode="single_inst"
+                        scope_desc="仅劫持单实例 [${target_inst}] (其余节点原生直连)"
+                    else
+                        scope_mode="all_v2bx"
+                        scope_desc="V2bX 全节点精准劫持"
+                    fi
+                else
+                    scope_mode="all_v2bx"
+                    scope_desc="V2bX 全节点精准劫持"
+                fi
+            elif [ "$sc_ans" == "2" ]; then
+                scope_mode="all_v2bx"
+                scope_desc="V2bX 全节点精准劫持 (SSH/隧道/探针不受影响)"
+            else
+                scope_mode="global"
+                scope_desc="全机全局 TCP 劫持"
+            fi
+        else
+            echo -e "  ${green}1. 精准劫持 V2bX 全部节点出站 (推荐)${NC} — 不影响 SSH、Cloudflare 隧道、探针监控与系统更新"
+            echo -e "  ${yellow}2. 全机全局 TCP 出站劫持${NC} — 整台小鸡所有程序全部强制走 S5 代理"
+            read -rp "请选择策略 [1-2] (默认 1): " sc_ans < /dev/tty
+            if [ "$sc_ans" != "2" ]; then
+                scope_mode="all_v2bx"
+                scope_desc="V2bX 全节点精准劫持 (SSH/隧道/探针不受影响)"
+            fi
+        fi
     else
-        echo -e "${YELLOW}ℹ 当前容器内核不支持 xt_owner 进程识别，自动使用全机全局安全劫持模式。${NC}"
+        echo -e "${YELLOW}ℹ 当前容器宿主机内核未开放 xt_owner 进程识别，自动使用全机全局安全劫持模式。${NC}"
     fi
 
     local block_leak="y"
@@ -487,7 +563,11 @@ except Exception:
 
     clear_hijack_iptables
 
-    iptables -t nat -N REDSOCKS
+    if ! iptables -t nat -N REDSOCKS; then
+        echo -e "${RED}❌ 致命错误: 内核 iptables NAT 表创建失败（容器可能未开启 NET_ADMIN 权限）！${NC}"
+        return 1
+    fi
+
     iptables -t nat -A REDSOCKS -d 0.0.0.0/8 -j RETURN
     iptables -t nat -A REDSOCKS -d 10.0.0.0/8 -j RETURN
     iptables -t nat -A REDSOCKS -d 100.64.0.0/10 -j RETURN
@@ -508,8 +588,8 @@ except Exception:
 
     iptables -t nat -A REDSOCKS -p tcp -j REDIRECT --to-ports 12345
 
-    if [ "$scope_mode" == "v2bx_only" ]; then
-        configure_v2bx_group "bind"
+    if [ "$scope_mode" == "single_inst" ] || [ "$scope_mode" == "all_v2bx" ]; then
+        configure_v2bx_group "$scope_mode" "$target_inst"
         iptables -t nat -A OUTPUT -p tcp -m owner --gid-owner v2bx -j REDSOCKS
         if [ "$block_leak" == "y" ]; then
             iptables -A OUTPUT -p udp --dport 443 -m owner --gid-owner v2bx -j REJECT 2>/dev/null
@@ -529,13 +609,13 @@ except Exception:
 
     echo -e "\n${GREEN}================================================================${NC}"
     echo -e "${GREEN}✅ 底层 S5 透明劫持部署完成！${NC}"
-    echo -e " 🎯 劫持模式: ${CYAN}$([[ "$scope_mode" == "v2bx_only" ]] && echo "V2bX 全节点精准劫持 (SSH/隧道/探针不受影响)" || echo "全机全局 TCP 劫持")${NC}"
+    echo -e " 🎯 劫持模式: ${CYAN}${scope_desc}${NC}"
     echo -e " 🌐 落地出口: ${CYAN}${S5_HOST} (${S5_IP}:${S5_PORT})${NC}"
     echo -e " 🛡️  防漏护盾: ${CYAN}$([[ "$block_leak" == "y" ]] && echo "已开启 (已封堵 IPv6 与 QUIC UDP 443 泄漏)" || echo "未开启")${NC}"
     echo -e "${GREEN}================================================================${NC}\n"
 }
 
-# ==================== 6. 诊断与一键剥离 ====================
+# ==================== 6. 诊断、Xray分流跳转与一键剥离 ====================
 diagnose_env() {
     echo -e "\n${CYAN}===========================================${NC}"
     echo -e "${YELLOW}🩺 底层 S5 透明劫持 & V2bX 深度体检${NC}"
@@ -551,17 +631,59 @@ diagnose_env() {
         echo -e " [${GREEN}已挂载${NC}] 内核 NAT OUTPUT -> REDSOCKS 劫持链已激活"
         iptables -t nat -L REDSOCKS -n -v 2>/dev/null | awk 'NR>2 {print "   " $0}'
     else
-        echo -e " [${YELLOW}未挂载${NC}] 当前未启用 iptables 底层劫持规则"
+        echo -e " [${RED}未挂载${NC}] 当前内核未激活 iptables 底层劫持规则"
+    fi
+
+    if compgen -G "/etc/systemd/system/v2bx@*.service.d/maimai-s5.conf" >/dev/null 2>&1; then
+        for d in /etc/systemd/system/v2bx@*.service.d/maimai-s5.conf; do
+            echo -e " [${GREEN}单实例绑定${NC}] $(basename "$(dirname "$d")")"
+        done
     fi
 
     echo -e "\n[${CYAN}出口验证${NC}] 正在通过 V2bX 所属组探测真实出网 IP..."
     local test_ip=""
-    if getent group v2bx >/dev/null 2>&1 && command -v sg >/dev/null 2>&1; then
-        test_ip=$(sg v2bx -c "curl -4 -s --max-time 6 https://api.ip.sb/ip" 2>/dev/null)
-    fi
+    test_ip=$(python3 -c "
+import os, grp, urllib.request
+try:
+    gid = grp.getgrnam('v2bx').gr_gid
+    os.setgid(gid)
+except Exception:
+    pass
+try:
+    req = urllib.request.Request('https://api.ip.sb/ip', headers={'User-Agent': 'curl/8.0'})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        print(r.read().decode().strip())
+except Exception:
+    pass
+" 2>/dev/null)
     [ -z "$test_ip" ] && test_ip=$(curl -4 -s --max-time 6 https://api.ip.sb/ip 2>/dev/null)
     echo -e " 当前生效出口 IPv4: ${GREEN}${test_ip:-探测超时}${NC}"
     echo -e "${CYAN}===========================================${NC}"
+}
+
+launch_xray_per_node_s5() {
+    echo -e "${CYAN}正在拉取 Xray 多节点独立 S5 路由调度器 (all/xmm24_1)...${NC}"
+    local tmp_mod="/tmp/xmm24_1_${RANDOM}.sh"
+    local ok=0
+    for mirror in "${GH_MIRRORS[@]}"; do
+        local u="${mirror}${REPO_RAW_BASE}/all/xmm24_1"
+        rm -f "$tmp_mod"
+        if curl -fsSL --connect-timeout 4 --max-time 15 "$u" -o "$tmp_mod" 2>/dev/null || \
+           wget -q -T 8 -O "$tmp_mod" "$u" 2>/dev/null; then
+            if [ -s "$tmp_mod" ] && grep -q "sh_ver=" "$tmp_mod"; then
+                sed -i 's/\r$//' "$tmp_mod" 2>/dev/null
+                bash -n "$tmp_mod" 2>/dev/null && { ok=1; break; }
+            fi
+        fi
+    done
+    if [ "$ok" -eq 1 ]; then
+        chmod +x "$tmp_mod"
+        bash "$tmp_mod"
+        rm -f "$tmp_mod"
+    else
+        rm -f "$tmp_mod"
+        echo -e "${RED}拉取 all/xmm24_1 失败，请检查网络连接！${NC}"
+    fi
 }
 
 uninstall_all() {
@@ -675,8 +797,10 @@ update_self() {
 while true; do
     MODE_TAG="${CYAN}未启用${NC}"
     if iptables -t nat -L OUTPUT -n 2>/dev/null | grep -q "REDSOCKS"; then
-        if iptables -t nat -L OUTPUT -n 2>/dev/null | grep -q "owner GID match"; then
-            MODE_TAG="${GREEN}V2bX 精准劫持中${NC}"
+        if compgen -G "/etc/systemd/system/v2bx@*.service.d/maimai-s5.conf" >/dev/null 2>&1; then
+            MODE_TAG="${GREEN}单实例精准劫持中${NC}"
+        elif iptables -t nat -L OUTPUT -n 2>/dev/null | grep -q "owner GID match"; then
+            MODE_TAG="${GREEN}V2bX 全节点精准劫持中${NC}"
         else
             MODE_TAG="${YELLOW}全机全局劫持中${NC}"
         fi
@@ -686,10 +810,11 @@ while true; do
     echo -e "${GREEN}  Maimai Cloud - S5 底层透明劫持 v${sh_ver}${NC}"
     echo -e "  环境: ${YELLOW}${SYS_MAN^^}${NC} | 状态: ${MODE_TAG}"
     echo -e "${CYAN}===========================================${NC}"
-    echo "  1. 部署 S5 落地 (支持单/多进程 & 全内核防漏流)"
+    echo "  1. 部署 S5 落地 (支持单实例隔离 / 全节点 / 全局)"
     echo "  2. 查看服务运行日志"
     echo "  3. 深度诊断 (端口监听 / NAT计数 / 出口IP验证)"
     echo "  4. 一键剥离 S5 落地 (回滚原生机房直连)"
+    echo "  5. 切换至 Xray 多节点独立 S5 路由 (xmm24_1)"
     echo "  8. 更新当前脚本"
     echo "  9. 退出"
     echo -e "${CYAN}===========================================${NC}"
@@ -700,6 +825,7 @@ while true; do
         2) view_logs ;;
         3) diagnose_env ;;
         4) uninstall_all ;;
+        5) launch_xray_per_node_s5 ;;
         8) update_self ;;
         9) exit 0 ;;
         *) echo -e "${RED}无效输入！${NC}" ;;
