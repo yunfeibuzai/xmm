@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =========================================================================
-#  麦卖云 (Maimai Cloud) - SOCKS5 底层透明劫持落地引擎 (v4.2.1-Ultimate)
+#  麦卖云 (Maimai Cloud) - SOCKS5 底层透明劫持落地引擎 (v4.2.2-Ultimate)
 #  路径：all/xmm_24
 #  适配: Debian / Ubuntu (Systemd) + Alpine (OpenRC) + 单实例/全节点精准劫持
 # =========================================================================
-sh_ver="4.2.1-Ultimate"
+sh_ver="4.2.2-Ultimate"
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
@@ -504,9 +504,9 @@ except Exception:
     if [ "$has_owner_mod" -eq 1 ]; then
         echo -e "\n${CYAN}请选择劫持范围策略：${NC}"
         if is_multi_mode; then
-            echo -e "  ${green}1. 精准劫持【指定单个隔离实例】${NC} — 实现单端口/单Hy2节点走 S5，其他节点保持直连"
-            echo -e "  ${cyan}2. 精准劫持【V2bX 全部节点出站】${NC} — 不影响 SSH、Cloudflare 隧道与探针监控"
-            echo -e "  ${yellow}3. 全机全局 TCP 出站劫持${NC} — 整台小鸡所有程序全部强制走 S5 代理"
+            echo -e "  ${GREEN}1. 精准劫持【指定单个隔离实例】${NC} — 实现单端口/单Hy2节点走 S5，其他节点保持直连"
+            echo -e "  ${CYAN}2. 精准劫持【V2bX 全部节点出站】${NC} — 不影响 SSH、Cloudflare 隧道与探针监控"
+            echo -e "  ${YELLOW}3. 全机全局 TCP 出站劫持${NC} — 整台小鸡所有程序全部强制走 S5 代理"
             read -rp "请选择策略 [1-3] (默认 1): " sc_ans < /dev/tty
             [[ -z "$sc_ans" ]] && sc_ans="1"
             if [ "$sc_ans" == "1" ]; then
@@ -518,7 +518,7 @@ except Exception:
                     local k=1
                     for sf in "${split_files[@]}"; do
                         local nids; nids=$(python3 -c "import json; d=json.load(open('$sf')); print(','.join(str(n.get('NodeID')) for n in d.get('Nodes',[])))" 2>/dev/null)
-                        echo -e "  ${green}${k}.${NC} $(basename "$sf" .json) (NodeID: ${nids:-?})"
+                        echo -e "  ${GREEN}${k}.${NC} $(basename "$sf" .json) (NodeID: ${nids:-?})"
                         ((k++))
                     done
                     read -rp "请输入实例序号 [1-$((k-1))] (默认 1): " inst_idx < /dev/tty
@@ -543,8 +543,8 @@ except Exception:
                 scope_desc="全机全局 TCP 劫持"
             fi
         else
-            echo -e "  ${green}1. 精准劫持 V2bX 全部节点出站 (推荐)${NC} — 不影响 SSH、Cloudflare 隧道、探针监控与系统更新"
-            echo -e "  ${yellow}2. 全机全局 TCP 出站劫持${NC} — 整台小鸡所有程序全部强制走 S5 代理"
+            echo -e "  ${GREEN}1. 精准劫持 V2bX 全部节点出站 (推荐)${NC} — 不影响 SSH、Cloudflare 隧道、探针监控与系统更新"
+            echo -e "  ${YELLOW}2. 全机全局 TCP 出站劫持${NC} — 整台小鸡所有程序全部强制走 S5 代理"
             read -rp "请选择策略 [1-2] (默认 1): " sc_ans < /dev/tty
             if [ "$sc_ans" != "2" ]; then
                 scope_mode="all_v2bx"
@@ -615,7 +615,7 @@ except Exception:
     echo -e "${GREEN}================================================================${NC}\n"
 }
 
-# ==================== 6. 诊断、Xray分流跳转与一键剥离 ====================
+# ==================== 6. 诊断、Xray/Sing分流跳转与一键剥离 ====================
 diagnose_env() {
     echo -e "\n${CYAN}===========================================${NC}"
     echo -e "${YELLOW}🩺 底层 S5 透明劫持 & V2bX 深度体检${NC}"
@@ -637,6 +637,10 @@ diagnose_env() {
     if compgen -G "/etc/systemd/system/v2bx@*.service.d/maimai-s5.conf" >/dev/null 2>&1; then
         for d in /etc/systemd/system/v2bx@*.service.d/maimai-s5.conf; do
             echo -e " [${GREEN}单实例绑定${NC}] $(basename "$(dirname "$d")")"
+        done
+    elif grep -ql 'command_user="root:v2bx"' /etc/init.d/v2bx_* 2>/dev/null; then
+        for rcf in $(grep -l 'command_user="root:v2bx"' /etc/init.d/v2bx_* 2>/dev/null); do
+            echo -e " [${GREEN}单实例绑定${NC}] $(basename "$rcf")"
         done
     fi
 
@@ -661,8 +665,8 @@ except Exception:
     echo -e "${CYAN}===========================================${NC}"
 }
 
-launch_xray_per_node_s5() {
-    echo -e "${CYAN}正在拉取 Xray 多节点独立 S5 路由调度器 (all/xmm24_1)...${NC}"
+launch_per_node_s5() {
+    echo -e "${CYAN}正在拉取多节点独立 S5 路由调度器 (all/xmm24_1)...${NC}"
     local tmp_mod="/tmp/xmm24_1_${RANDOM}.sh"
     local ok=0
     for mirror in "${GH_MIRRORS[@]}"; do
@@ -797,7 +801,8 @@ update_self() {
 while true; do
     MODE_TAG="${CYAN}未启用${NC}"
     if iptables -t nat -L OUTPUT -n 2>/dev/null | grep -q "REDSOCKS"; then
-        if compgen -G "/etc/systemd/system/v2bx@*.service.d/maimai-s5.conf" >/dev/null 2>&1; then
+        if compgen -G "/etc/systemd/system/v2bx@*.service.d/maimai-s5.conf" >/dev/null 2>&1 || \
+           grep -ql 'command_user="root:v2bx"' /etc/init.d/v2bx_* 2>/dev/null; then
             MODE_TAG="${GREEN}单实例精准劫持中${NC}"
         elif iptables -t nat -L OUTPUT -n 2>/dev/null | grep -q "owner GID match"; then
             MODE_TAG="${GREEN}V2bX 全节点精准劫持中${NC}"
@@ -814,7 +819,7 @@ while true; do
     echo "  2. 查看服务运行日志"
     echo "  3. 深度诊断 (端口监听 / NAT计数 / 出口IP验证)"
     echo "  4. 一键剥离 S5 落地 (回滚原生机房直连)"
-    echo "  5. 切换至 Xray 多节点独立 S5 路由 (xmm24_1)"
+    echo "  5. 切换至多节点独立 S5 路由调度 (xmm24_1)"
     echo "  8. 更新当前脚本"
     echo "  9. 退出"
     echo -e "${CYAN}===========================================${NC}"
@@ -825,7 +830,7 @@ while true; do
         2) view_logs ;;
         3) diagnose_env ;;
         4) uninstall_all ;;
-        5) launch_xray_per_node_s5 ;;
+        5) launch_per_node_s5 ;;
         8) update_self ;;
         9) exit 0 ;;
         *) echo -e "${RED}无效输入！${NC}" ;;
