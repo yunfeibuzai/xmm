@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # 麦卖云 V2bX 节点管理 • 克隆复用 • 体检 • 外置 ACME 证书中心 (all/xmm12)
-sh_ver="5.0.1-Pro"
+sh_ver="5.1.0-Pro"
 
 # 0. POSIX /bin/sh 自愈引导
 if [ -z "$BASH_VERSION" ]; then
@@ -94,74 +94,6 @@ fetch_github_module() {
     return 1
 }
 
-# ════════════════════ 本地有效证书嗅探器 ════════════════════
-find_local_valid_cert() {
-    local target_domain="$1"
-    [[ -z "$target_domain" || "$target_domain" == "-" ]] && return 1
-    python3 - "$target_domain" <<'PYEOF'
-import os, re, subprocess, sys
-
-td = sys.argv[1].strip().lower()
-wildcard = "*." + td.split(".", 1)[1] if "." in td else ""
-search_dirs = ["/etc/V2bX", "/etc/V2bX/cert", "/etc/V2bX/certs", "/root/.acme.sh"]
-scanned = set()
-exact_match = None
-wild_match = None
-
-for base_dir in search_dirs:
-    if not os.path.isdir(base_dir):
-        continue
-    for root, _, files in os.walk(base_dir):
-        for fn in files:
-            if not fn.lower().endswith((".crt", ".pem", ".cer")):
-                continue
-            if "ca.cer" in fn.lower() or ("chain" in fn.lower() and "fullchain" not in fn.lower()):
-                continue
-            c_path = os.path.join(root, fn)
-            if c_path in scanned:
-                continue
-            scanned.add(c_path)
-
-            chk = subprocess.run(
-                ["openssl", "x509", "-in", c_path, "-noout", "-checkend", "86400", "-ext", "subjectAltName", "-subject"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
-            )
-            if chk.returncode != 0:
-                continue
-
-            stem = os.path.splitext(fn)[0].replace("_ecc", "").replace("fullchain", "")
-            k_candidates = [
-                os.path.splitext(c_path)[0] + ".key",
-                os.path.join(root, stem + ".key") if stem else "",
-                os.path.join(root, os.path.basename(root).replace("_ecc", "") + ".key"),
-                os.path.join(root, "privkey.pem"),
-                os.path.join(root, "private.key"),
-            ]
-            k_path = next((kp for kp in k_candidates if kp and os.path.isfile(kp) and os.path.getsize(kp) > 0), "")
-            if not k_path:
-                for f2 in files:
-                    if f2.lower().endswith(".key"):
-                        k_path = os.path.join(root, f2)
-                        break
-            if not k_path:
-                continue
-
-            domains = [d.lower() for d in re.findall(r'DNS:([^\s,]+)', chk.stdout)]
-            cn_m = re.search(r'CN\s*=\s*([^\s,/]+)', chk.stdout)
-            if cn_m:
-                domains.append(cn_m.group(1).lower())
-
-            if td in domains and not exact_match:
-                exact_match = (c_path, k_path)
-            elif wildcard and wildcard in domains and not wild_match:
-                wild_match = (c_path, k_path)
-
-res = exact_match or wild_match
-if res:
-    print(f"{res[0]}|{res[1]}")
-PYEOF
-}
-
 # ════════════════════ UI 组件库 ════════════════════
 ui_line() {
     echo -e "${dim}────────────────────────────────────────────────────────${plain}"
@@ -219,7 +151,7 @@ multi_split_configs() {
     mkdir -p /etc/V2bX/nodes /var/log/V2bX
     rm -f /etc/V2bX/nodes/node_*.json /etc/V2bX/nodes/port_*.json
 
-    echo -e " ${cyan}正在查询面板真实端口、匹配本机证书并按端口合并拆分配置...${plain}"
+    echo -e " ${cyan}正在查询面板真实端口、校验本机证书密钥对并按端口合并拆分配置...${plain}"
     python3 - <<'PYEOF'
 import json, os, re, subprocess, urllib.request, urllib.parse, ssl, sys
 
@@ -236,6 +168,51 @@ nodes = cfg.get("Nodes", [])
 if not nodes:
     sys.exit(1)
 
+def verify_key_pair(c_path, k_path):
+    if not (c_path and k_path and os.path.isfile(c_path) and os.path.isfile(k_path)):
+        return False
+    if os.path.getsize(c_path) == 0 or os.path.getsize(k_path) == 0:
+        return False
+    p1 = subprocess.run(
+        ["openssl", "x509", "-noout", "-pubkey", "-in", c_path],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    p2 = subprocess.run(
+        ["openssl", "pkey", "-pubout", "-in", k_path],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    return (
+        p1.returncode == 0
+        and p2.returncode == 0
+        and len(p1.stdout.strip()) > 0
+        and p1.stdout.strip() == p2.stdout.strip()
+    )
+
+def find_paired_key(c_path):
+    root = os.path.dirname(c_path)
+    fn = os.path.basename(c_path)
+    stem = os.path.splitext(fn)[0].replace("_ecc", "").replace("fullchain", "")
+    k_candidates = [
+        re.sub(r'\.cert\.pem$', '.key.pem', c_path, flags=re.I),
+        re.sub(r'\.crt$', '.key', c_path, flags=re.I),
+        re.sub(r'\.cer$', '.key', c_path, flags=re.I),
+        os.path.splitext(c_path)[0] + ".key",
+        os.path.splitext(c_path)[0] + ".key.pem",
+        os.path.join(root, stem + ".key") if stem else "",
+        os.path.join(root, stem + ".key.pem") if stem else "",
+        os.path.join(root, os.path.basename(root).replace("_ecc", "") + ".key"),
+        os.path.join(root, "privkey.pem"),
+        os.path.join(root, "private.key"),
+    ]
+    seen = set()
+    for kp in k_candidates:
+        if not kp or kp in seen or kp == c_path:
+            continue
+        seen.add(kp)
+        if verify_key_pair(c_path, kp):
+            return kp
+    return ""
+
 cert_inventory = []
 search_dirs = ["/etc/V2bX", "/etc/V2bX/cert", "/etc/V2bX/certs", "/root/.acme.sh"]
 scanned_certs = set()
@@ -244,10 +221,11 @@ for base_dir in search_dirs:
     if not os.path.isdir(base_dir):
         continue
     for root, _, files in os.walk(base_dir):
-        for fn in files:
-            if not fn.lower().endswith((".crt", ".pem", ".cer")):
+        for fn in sorted(files):
+            low = fn.lower()
+            if not low.endswith((".crt", ".pem", ".cer")):
                 continue
-            if "ca.cer" in fn.lower() or ("chain" in fn.lower() and "fullchain" not in fn.lower()):
+            if low.endswith(".key.pem") or "ca.cer" in low or ("chain" in low and "fullchain" not in low):
                 continue
             c_path = os.path.join(root, fn)
             if c_path in scanned_certs:
@@ -261,20 +239,7 @@ for base_dir in search_dirs:
             if chk.returncode != 0:
                 continue
 
-            stem = os.path.splitext(fn)[0].replace("_ecc", "").replace("fullchain", "")
-            k_candidates = [
-                os.path.splitext(c_path)[0] + ".key",
-                os.path.join(root, stem + ".key") if stem else "",
-                os.path.join(root, os.path.basename(root).replace("_ecc", "") + ".key"),
-                os.path.join(root, "privkey.pem"),
-                os.path.join(root, "private.key"),
-            ]
-            k_path = next((kp for kp in k_candidates if kp and os.path.isfile(kp) and os.path.getsize(kp) > 0), "")
-            if not k_path:
-                for f2 in files:
-                    if f2.lower().endswith(".key"):
-                        k_path = os.path.join(root, f2)
-                        break
+            k_path = find_paired_key(c_path)
             if not k_path:
                 continue
 
@@ -334,7 +299,23 @@ for node in nodes:
     cmode = str(cert_cfg.get("CertMode", "")).lower()
     cdomain = str(cert_cfg.get("CertDomain", "")).strip() or remote_host
 
-    if cmode in ("dns", "http", "") and cdomain:
+    if cmode == "file":
+        cf = str(cert_cfg.get("CertFile", ""))
+        kf = str(cert_cfg.get("KeyFile", ""))
+        if not verify_key_pair(cf, kf):
+            repaired_k = find_paired_key(cf) if os.path.isfile(cf) else ""
+            if repaired_k:
+                cert_cfg["KeyFile"] = repaired_k
+                node["CertConfig"] = cert_cfg
+                print(f"   ├─ [密钥自愈] NodeID {nid} 修正错配私钥 -> {repaired_k}")
+            else:
+                matched = find_matching_cert(cdomain)
+                if matched:
+                    cert_cfg["CertFile"] = matched[0]
+                    cert_cfg["KeyFile"] = matched[1]
+                    node["CertConfig"] = cert_cfg
+                    print(f"   ├─ [证书自愈] NodeID {nid} 重新匹配有效密钥对 -> {matched[0]}")
+    elif cmode in ("dns", "http", "") and cdomain:
         matched = find_matching_cert(cdomain)
         if matched:
             cert_cfg["CertMode"] = "file"
@@ -547,60 +528,6 @@ restart_v2bx_service() {
     fi
 }
 
-choose_and_apply_run_mode() {
-    echo ""
-    ui_section "选择 V2bX 进程运行架构"
-    echo -e "  ${cyan}[1] 单进程标准模式${plain}   ${dim}• 所有节点共用 1 个 V2bX 进程，内存占用最低 (适合 128M~256M 小鸡)${plain}"
-    echo -e "  ${cyan}[2] 多进程隔离模式${plain}   ${dim}• 按监听端口独立隔离，单节点证书/配置异常绝不连坐其他端口${plain}"
-    local default_mode="1"
-    detect_multi_active && default_mode="2"
-
-    echo -ne " ${bold}▸ 请选择运行架构${plain} [1-2, 默认 ${default_mode}]: "
-    read -r run_mode_sel < /dev/tty
-    [[ -z "$run_mode_sel" ]] && run_mode_sel="$default_mode"
-
-    if [[ "$run_mode_sel" == "2" ]]; then
-        echo -e " ${cyan}正在按端口拆分隔离实例并启动守护服务...${plain}"
-        sync_multi_process_instances
-        return
-    fi
-
-    rm -f /etc/V2bX/nodes/.multi_enabled /etc/V2bX/nodes/port_*.json /etc/V2bX/nodes/node_*.json 2>/dev/null
-    if is_systemd; then
-        for old_srv in /etc/systemd/system/multi-user.target.wants/v2bx@*.service; do
-            [[ -e "$old_srv" ]] || continue
-            local srv_base; srv_base=$(basename "$old_srv")
-            systemctl stop "$srv_base" 2>/dev/null
-            systemctl disable "$srv_base" >/dev/null 2>&1
-        done
-        rm -f /etc/systemd/system/v2bx@.service
-        systemctl daemon-reload
-        systemctl unmask V2bX.service >/dev/null 2>&1
-        systemctl enable V2bX.service >/dev/null 2>&1
-        systemctl reset-failed V2bX.service 2>/dev/null
-        if systemctl restart V2bX 2>/dev/null; then
-            echo -e " ${green}✔ Systemd: 已切换为【单进程标准模式】并成功启动！${plain}"
-        else
-            echo -e " ${yellow}⚠ Systemd: 配置已落盘为单进程模式，请使用主菜单选项 1 或 4 启动服务。${plain}"
-        fi
-    elif command -v rc-service &>/dev/null; then
-        for old_rc in /etc/init.d/V2bX.node_* /etc/init.d/v2bx.node_* /etc/init.d/v2bx.port_* /etc/init.d/v2bx_node_* /etc/init.d/v2bx_port_*; do
-            [[ -f "$old_rc" ]] || continue
-            local rc_base; rc_base=$(basename "$old_rc")
-            rc-service "$rc_base" stop 2>/dev/null
-            rc-update del "$rc_base" default >/dev/null 2>&1
-            rm -f "$old_rc"
-        done
-        [[ -f /etc/init.d/V2bX ]] && chmod +x /etc/init.d/V2bX 2>/dev/null
-        rc-update add V2bX default >/dev/null 2>&1
-        if rc-service V2bX restart 2>/dev/null; then
-            echo -e " ${green}✔ OpenRC: 已切换为【单进程标准模式】并成功启动！${plain}"
-        else
-            echo -e " ${yellow}⚠ OpenRC: 配置已落盘为单进程模式，待启动后生效。${plain}"
-        fi
-    fi
-}
-
 # ════════════════════ 1. 拉取独立模块 all/xmm12_1 新增节点 ════════════════════
 launch_append_node_module() {
     local tmp_mod="/tmp/xmm12_1_${RANDOM}.sh"
@@ -615,242 +542,18 @@ launch_append_node_module() {
     fi
 }
 
-# ════════════════════ 2. 识别本机已有配置并改 NodeID 直接复用 ════════════════════
-list_local_node_templates() {
-    python3 - <<'PYEOF'
-import json, os, re
-
-files = []
-if os.path.isfile("/etc/V2bX/config.json"):
-    files.append("/etc/V2bX/config.json")
-if os.path.isdir("/etc/V2bX/nodes"):
-    for fn in sorted(os.listdir("/etc/V2bX/nodes")):
-        if fn.endswith(".json"):
-            files.append(os.path.join("/etc/V2bX/nodes", fn))
-
-nodes_map = {}
-for fp in files:
-    try:
-        raw = open(fp, "r", encoding="utf-8").read()
-        try:
-            data = json.loads(raw)
-        except Exception:
-            data = json.loads(re.sub(r'(?<!:)//.*', '', raw))
-        for n in data.get("Nodes", []):
-            nid = str(n.get("NodeID", ""))
-            if nid:
-                nodes_map[nid] = n
-    except Exception:
-        pass
-
-for idx, (nid, n) in enumerate(nodes_map.items(), 1):
-    core = n.get("Core", "xray")
-    ntype = n.get("NodeType", "unknown")
-    cert = n.get("CertConfig") or {}
-    cmode = cert.get("CertMode", "none")
-    cdom = cert.get("CertDomain", "") or "-"
-    host = n.get("ApiHost", "")
-    print(f"{idx}|{nid}|{ntype}|{core}|{cmode}|{cdom}|{host}")
-PYEOF
-}
-
-clone_from_local_config() {
-    ui_banner
-    ui_section "♻️ 识别本机已有配置 ➔ 改 NodeID 直接复用"
-    local tpl_list
-    tpl_list=$(list_local_node_templates)
-    if [[ -z "$tpl_list" ]]; then
-        echo -e " ${red}✖ 未在本机扫描到任何有效的历史节点配置！请先使用选项 [1] 新增节点。${plain}"
-        return 1
+# ════════════════════ 2. 拉取独立模块 all/xmm12_2 克隆复用节点 ════════════════════
+launch_clone_node_module() {
+    local tmp_mod="/tmp/xmm12_2_${RANDOM}.sh"
+    echo -e "\n${cyan}正在拉取独立克隆复用向导模块 (all/xmm12_2)...${plain}"
+    if fetch_github_module "all/xmm12_2" "$tmp_mod" "sh_ver="; then
+        chmod +x "$tmp_mod"
+        bash "$tmp_mod"
+        rm -f "$tmp_mod"
+    else
+        rm -f "$tmp_mod"
+        echo -e "${red}✖ 拉取 all/xmm12_2 模块失败，请检查网络或确认仓库已上传 all/xmm12_2！${plain}"
     fi
-
-    printf " ${yellow}%-5s %-9s %-12s %-10s %-10s %-26s${plain}\n" "序号" "NodeID" "协议类型" "内核" "证书模式" "绑定域名"
-    ui_line
-    local total_tpl=0
-    while IFS='|' read -r idx nid ntype core cmode cdom host; do
-        [[ -z "$idx" ]] && continue
-        printf " ${green}[%-1s]${plain}   %-9s %-12s %-10s %-10s %-26s\n" "$idx" "$nid" "$ntype" "$core" "$cmode" "$cdom"
-        ((total_tpl++))
-    done <<< "$tpl_list"
-    ui_line
-
-    echo -ne " ${bold}▸ 请选择要克隆复用的模板【序号】${plain} [1-${total_tpl}, 回车取消]: "
-    read -r tpl_idx < /dev/tty
-    [[ -z "$tpl_idx" ]] && return 0
-    if [[ ! "$tpl_idx" =~ ^[0-9]+$ ]] || [[ "$tpl_idx" -lt 1 ]] || [[ "$tpl_idx" -gt "$total_tpl" ]]; then
-        echo -e " ${red}✖ 序号无效！${plain}"
-        return 1
-    fi
-
-    local chosen_line src_nid src_type src_core src_cmode src_cdom
-    chosen_line=$(echo "$tpl_list" | sed -n "${tpl_idx}p")
-    src_nid=$(echo "$chosen_line" | cut -d'|' -f2)
-    src_type=$(echo "$chosen_line" | cut -d'|' -f3)
-    src_core=$(echo "$chosen_line" | cut -d'|' -f4)
-    src_cmode=$(echo "$chosen_line" | cut -d'|' -f5)
-    src_cdom=$(echo "$chosen_line" | cut -d'|' -f6)
-
-    echo -e "\n 已选定模板: ${green}NodeID ${src_nid}${plain} (${src_type} / ${src_core} / 证书: ${src_cmode})"
-    if [[ "$src_type" =~ ^(hysteria2|tuic|hysteria)$ ]]; then
-        echo -e " ${yellow}💡 提示：UDP 协议 (${src_type}) 同机复用时，请在面板后台为新 NodeID 分配不同的端口。${plain}"
-    elif [[ "$src_cmode" != "none" ]]; then
-        echo -e " ${yellow}💡 提示：CF CDN / TLS 节点同机复用时，建议在面板后台错开端口 (如 443/2053/2083/2087/2096/8443)。${plain}"
-    fi
-
-    echo -e "\n ${cyan}[1] 追加为新节点${plain} ${dim}(保留本机原有节点，将新 NodeID 加入配置，推荐)${plain}"
-    echo -e " ${cyan}[2] 覆盖替换原有配置${plain} ${dim}(清空原有节点，仅保留这个新 NodeID)${plain}"
-    echo -ne " ${bold}▸ 请选择写入方式${plain} [1-2, 默认 1]: "
-    read -r write_mode < /dev/tty
-    [[ -z "$write_mode" ]] && write_mode="1"
-
-    local batch_count=0
-    while true; do
-        local new_nid=""
-        while [[ ! "$new_nid" =~ ^[0-9]+$ ]]; do
-            echo -ne "\n ${bold}▸ 请输入新的 NodeID${plain} (纯数字): "
-            read -r new_nid < /dev/tty
-        done
-
-        local new_domain="" effective_domain="$src_cdom"
-        if [[ "$src_cmode" != "none" ]]; then
-            echo -ne " ${bold}▸ 确认域名${plain} ${dim}[回车直接复用原域名与证书 (${src_cdom})，或输入新域名]${plain}: "
-            read -r new_domain < /dev/tty
-            [[ -n "$new_domain" ]] && effective_domain="$new_domain"
-        fi
-
-        local cert_hint=""
-        if [[ "$src_cmode" != "none" && -n "$effective_domain" && "$effective_domain" != "-" ]]; then
-            cert_hint=$(find_local_valid_cert "$effective_domain")
-        fi
-
-        export SRC_NID="$src_nid" NEW_NID="$new_nid" NEW_DOMAIN="$new_domain" CERT_HINT="$cert_hint" WRITE_MODE="$write_mode" BATCH_IDX="$batch_count"
-        python3 - <<'PYEOF'
-import copy, json, os, re, sys
-
-src_nid = os.environ["SRC_NID"]
-new_nid = int(os.environ["NEW_NID"])
-new_domain = os.environ.get("NEW_DOMAIN", "").strip()
-cert_hint = os.environ.get("CERT_HINT", "").strip()
-write_mode = os.environ.get("WRITE_MODE", "1")
-batch_idx = int(os.environ.get("BATCH_IDX", "0"))
-
-def load_json_relaxed(path):
-    raw = open(path, "r", encoding="utf-8").read()
-    try:
-        return json.loads(raw)
-    except Exception:
-        return json.loads(re.sub(r'(?<!:)//.*', '', raw))
-
-master_path = "/etc/V2bX/config.json"
-cfg = load_json_relaxed(master_path) if os.path.isfile(master_path) else {
-    "Log": {"Level": "error", "Output": ""},
-    "Runtime": {"GCPercent": 50, "MemoryLimitPercent": 70},
-    "Cores": [],
-    "Nodes": []
-}
-
-tpl_node = None
-tpl_core_obj = None
-search_files = [master_path]
-if os.path.isdir("/etc/V2bX/nodes"):
-    for fn in sorted(os.listdir("/etc/V2bX/nodes")):
-        if fn.endswith(".json"):
-            search_files.append(os.path.join("/etc/V2bX/nodes", fn))
-
-for fp in search_files:
-    if not os.path.isfile(fp):
-        continue
-    try:
-        d = load_json_relaxed(fp)
-        for n in d.get("Nodes", []):
-            if str(n.get("NodeID", "")) == src_nid:
-                tpl_node = copy.deepcopy(n)
-                c_type = str(n.get("Core", "xray")).lower()
-                for c in d.get("Cores", []):
-                    if str(c.get("Type", "")).lower() == c_type:
-                        tpl_core_obj = copy.deepcopy(c)
-    except Exception:
-        pass
-
-if not tpl_node:
-    print("  [错误] 找不到源节点模板！", file=sys.stderr)
-    sys.exit(1)
-
-cloned = copy.deepcopy(tpl_node)
-cloned["NodeID"] = new_nid
-
-cert = cloned.get("CertConfig") or {}
-old_dom = str(cert.get("CertDomain", ""))
-target_dom = new_domain if new_domain else old_dom
-if new_domain:
-    cert["CertDomain"] = new_domain
-
-if cert_hint and "|" in cert_hint:
-    cp, kp = cert_hint.split("|", 1)
-    prev_mode = str(cert.get("CertMode", "")).lower()
-    cert["CertMode"] = "file"
-    cert["CertFile"] = cp
-    cert["KeyFile"] = kp
-    if prev_mode in ("http", "dns"):
-        print(f"  [证书免重申] 域名 {target_dom} 命中本机有效证书，已自动从 {prev_mode} 转为 file 模式 -> {cp}")
-    elif new_domain:
-        print(f"  [证书复用] 新域名 {target_dom} 已命中本机有效证书 -> {cp}")
-elif new_domain and cert.get("CertMode") == "file" and old_dom and old_dom in str(cert.get("CertFile", "")):
-    cert["CertFile"] = str(cert["CertFile"]).replace(old_dom, new_domain)
-    cert["KeyFile"] = str(cert["KeyFile"]).replace(old_dom, new_domain)
-
-if cert:
-    cloned["CertConfig"] = cert
-
-needed_core = str(cloned.get("Core", "xray")).lower()
-existing_cores = {str(c.get("Type", "")).lower() for c in cfg.get("Cores", [])}
-if needed_core not in existing_cores:
-    if tpl_core_obj:
-        cfg.setdefault("Cores", []).append(tpl_core_obj)
-    elif needed_core == "xray":
-        cfg.setdefault("Cores", []).append({
-            "Type": "xray",
-            "Log": {"Level": "error", "AccessPath": "", "ErrorPath": "/etc/V2bX/error.log", "MaxSize": 100, "MaxBackups": 0, "MaxDays": 90, "Compress": True},
-            "AssetPath": "/etc/V2bX/",
-            "DnsConfigPath": "/etc/V2bX/dns.json",
-            "OutboundConfigPath": "/etc/V2bX/custom_outbound.json",
-            "RouteConfigPath": "/etc/V2bX/route.json",
-            "XrayConnectionConfig": {"handshake": 4, "connIdle": 120, "uplinkOnly": 2, "downlinkOnly": 4, "bufferSize": 64}
-        })
-    elif needed_core == "sing":
-        cfg.setdefault("Cores", []).append({
-            "Type": "sing",
-            "Log": {"Level": "error", "Timestamp": True},
-            "NTP": {"Enable": False, "Server": "time.apple.com", "ServerPort": 0},
-            "OriginalPath": "/etc/V2bX/sing_origin.json"
-        })
-    elif needed_core == "hysteria2":
-        cfg.setdefault("Cores", []).append({"Type": "hysteria2", "Log": {"Level": "error"}})
-
-if write_mode == "2" and batch_idx == 0:
-    cfg["Nodes"] = [cloned]
-else:
-    nodes = [n for n in cfg.get("Nodes", []) if int(n.get("NodeID", -1)) != new_nid]
-    nodes.append(cloned)
-    cfg["Nodes"] = nodes
-
-tmp_p = master_path + ".tmp"
-with open(tmp_p, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2, ensure_ascii=False)
-os.replace(tmp_p, master_path)
-print(f"  ✔ 已成功克隆生成 NodeID: {new_nid} ({cloned.get('NodeType')} / {cloned.get('Core')})")
-PYEOF
-        [[ $? -ne 0 ]] && return 1
-        ((batch_count++))
-
-        echo -ne "\n ${bold}▸ 是否继续基于此模板复用下一个 NodeID？${plain} [y/N, 默认 N]: "
-        read -r more_clone < /dev/tty
-        [[ ! "$more_clone" =~ ^[Yy]$ ]] && break
-    done
-
-    echo -e "\n ${green}✔ 共完成 ${batch_count} 个节点配置复用并写入 /etc/V2bX/config.json！${plain}"
-    choose_and_apply_run_mode
-    return 0
 }
 
 # ════════════════════ 3. 面板对接与网络“红绿灯”四维体检中心 ════════════════════
@@ -878,7 +581,7 @@ traffic_light_health_check() {
     listen_snapshot=$(ss -tuln 2>/dev/null || netstat -tuln 2>/dev/null)
 
     ui_line
-    echo -e " ${bold}正在逐节点执行 API 握手、端口监听与证书有效期巡检...${plain}\n"
+    echo -e " ${bold}正在逐节点执行 API 握手、端口监听与证书密钥对巡检...${plain}\n"
 
     local node_len
     node_len=$(jq '(.Nodes // []) | length' "$config_file")
@@ -889,7 +592,7 @@ traffic_light_health_check() {
 
     local i=0
     while [[ $i -lt $node_len ]]; do
-        local c_core c_host c_key c_id c_type c_cmode c_cfile
+        local c_core c_host c_key c_id c_type c_cmode c_cfile c_kfile
         c_core=$(jq -r ".Nodes[$i].Core // \"xray\"" "$config_file")
         c_host=$(jq -r ".Nodes[$i].ApiHost // \"\"" "$config_file")
         c_key=$(jq -r ".Nodes[$i].ApiKey // \"\"" "$config_file")
@@ -897,13 +600,15 @@ traffic_light_health_check() {
         c_type=$(jq -r ".Nodes[$i].NodeType // \"vless\"" "$config_file")
         c_cmode=$(jq -r ".Nodes[$i].CertConfig.CertMode // \"none\"" "$config_file")
         c_cfile=$(jq -r ".Nodes[$i].CertConfig.CertFile // \"\"" "$config_file")
+        c_kfile=$(jq -r ".Nodes[$i].CertConfig.KeyFile // \"\"" "$config_file")
 
         if [[ "$is_multi" = true ]] && compgen -G "/etc/V2bX/nodes/*.json" >/dev/null 2>&1; then
             local split_cert_info
-            split_cert_info=$(jq -r --argjson nid "$c_id" '(.Nodes // [])[] | select(.NodeID == $nid) | "\(.CertConfig.CertMode // "")|\(.CertConfig.CertFile // "")"' /etc/V2bX/nodes/*.json 2>/dev/null | head -n1)
-            if [[ -n "$split_cert_info" && "$split_cert_info" != "|" ]]; then
-                c_cmode="${split_cert_info%%|*}"
-                c_cfile="${split_cert_info##*|}"
+            split_cert_info=$(jq -r --argjson nid "$c_id" '(.Nodes // [])[] | select(.NodeID == $nid) | "\(.CertConfig.CertMode // "")|\(.CertConfig.CertFile // "")|\(.CertConfig.KeyFile // "")"' /etc/V2bX/nodes/*.json 2>/dev/null | head -n1)
+            if [[ -n "$split_cert_info" && "$split_cert_info" != "||" ]]; then
+                c_cmode=$(echo "$split_cert_info" | cut -d'|' -f1)
+                c_cfile=$(echo "$split_cert_info" | cut -d'|' -f2)
+                c_kfile=$(echo "$split_cert_info" | cut -d'|' -f3)
             fi
         fi
 
@@ -975,14 +680,18 @@ traffic_light_health_check() {
 
         if [[ "$c_cmode" == "file" ]]; then
             if [[ -f "$c_cfile" && -s "$c_cfile" ]]; then
-                local exp_date
+                local exp_date pub_c pub_k
                 exp_date=$(openssl x509 -enddate -noout -in "$c_cfile" 2>/dev/null | cut -d= -f2)
-                if ! openssl x509 -checkend 0 -noout -in "$c_cfile" >/dev/null 2>&1; then
+                pub_c=$(openssl x509 -noout -pubkey -in "$c_cfile" 2>/dev/null | openssl md5)
+                pub_k=$(openssl pkey -pubout -in "$c_kfile" 2>/dev/null | openssl md5)
+                if [[ ! -f "$c_kfile" || "$pub_c" != "$pub_k" ]]; then
+                    echo -e "│ 证书状态: 🔴 ${red}[公私钥不匹配!] 证书: ${c_cfile} | 私钥: ${c_kfile}${plain}"
+                elif ! openssl x509 -checkend 0 -noout -in "$c_cfile" >/dev/null 2>&1; then
                     echo -e "│ 证书状态: 🔴 ${red}[已过期!] 到期时间: ${exp_date}${plain}"
                 elif ! openssl x509 -checkend 1296000 -noout -in "$c_cfile" >/dev/null 2>&1; then
                     echo -e "│ 证书状态: 🟡 ${yellow}[即将过期(<15天)] 到期: ${exp_date}${plain}"
                 else
-                    echo -e "│ 证书状态: 🟢 ${green}[健康有效] 到期: ${exp_date:-未知}${plain}"
+                    echo -e "│ 证书状态: 🟢 ${green}[密钥匹配且有效] 到期: ${exp_date:-未知}${plain}"
                 fi
             else
                 echo -e "│ 证书状态: 🔴 ${red}[证书缺失] 找不到: ${c_cfile}${plain}"
@@ -1168,10 +877,10 @@ external_acme_console() {
                 done
                 echo -ne " ${bold}▸ 请输入要绑定的证书文件名(不含.cert.pem)${plain}: "
                 read -r b_dom < /dev/tty
-                if [[ -f "/etc/V2bX/${b_dom}.cert.pem" ]]; then
+                if [[ -f "/etc/V2bX/${b_dom}.cert.pem" && -f "/etc/V2bX/${b_dom}.key.pem" ]]; then
                     acme_bind_to_node "$b_dom" "/etc/V2bX/${b_dom}.cert.pem" "/etc/V2bX/${b_dom}.key.pem"
                 else
-                    echo -e " ${red}✖ 未找到 /etc/V2bX/${b_dom}.cert.pem${plain}"
+                    echo -e " ${red}✖ 未找到成对的 /etc/V2bX/${b_dom}.cert.pem 与 .key.pem${plain}"
                 fi
                 echo -ne "\n ${dim}按回车键继续...${plain}"; read -r < /dev/tty
                 ;;
@@ -1249,8 +958,8 @@ update_self_script() {
 show_xmm12_menu() {
     ui_banner
     echo -e "  ${green}${bold}1.${plain} ➕ 在原有配置新增节点 ${dim}(拉取 all/xmm12_1 无缝增量追加)${plain}"
-    echo -e "  ${green}${bold}2.${plain} ♻️ 识别本机已有配置改 ID 复用 ${dim}(克隆现有节点 / 自动转 file 证书)${plain}"
-    echo -e "  ${green}${bold}3.${plain} 🚦 面板对接“红绿灯”体检中心 ${dim}(API 握手测通 / 端口监听 / 证书巡检)${plain}"
+    echo -e "  ${green}${bold}2.${plain} ♻️ 识别本机已有配置改 ID 复用 ${dim}(拉取 all/xmm12_2 克隆现有节点)${plain}"
+    echo -e "  ${green}${bold}3.${plain} 🚦 面板对接“红绿灯”体检中心 ${dim}(API 握手测通 / 端口监听 / 密钥巡检)${plain}"
     echo -e "  ${green}${bold}4.${plain} 🔐 独立外置 ACME.sh 证书控制台 ${dim}(CF DNS 申请 / 自动续签 / 一键挂载)${plain}"
     echo -e "  ${green}${bold}5.${plain} 🗑️ 现有节点精准查看与移除 ${dim}(按 NodeID 删除单个节点)${plain}"
     echo -e "  ${green}${bold}6.${plain} 🔄 在线更新当前脚本 ${dim}(同步 GitHub 最新版 all/xmm12)${plain}"
@@ -1266,7 +975,7 @@ while true; do
     [[ -z "$menu_num" ]] && menu_num="1"
     case "$menu_num" in
         1) launch_append_node_module ;;
-        2) clone_from_local_config ;;
+        2) launch_clone_node_module ;;
         3) traffic_light_health_check ;;
         4) external_acme_console ;;
         5) remove_single_node ;;
